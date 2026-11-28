@@ -84,6 +84,19 @@ fn waitingPane(panes: *const Panes) ?*Pane {
     return null;
 }
 
+/// The float the cursor is in, if it's focusable and nobody said it was
+/// entered. A plugin that opens its window with autocommands off, as
+/// fzf-lua opens its picker, fires no WinEnter, so windows.lua never says;
+/// but Neovim draws the cursor in the current window regardless, so it
+/// counts as entered. Floats that only show the cursor, as noice's command
+/// line does, aren't focusable, and the popup menu (window -1) never holds it.
+pub fn enteredWithoutWinEnter(grids: *const Grids, entered: []const i64) ?i64 {
+    const w = grids.winOn(grids.cursor_grid) orelse return null;
+    if (w.kind != .float or !w.float.focusable or w.win < 0) return null;
+    if (std.mem.indexOfScalar(i64, entered, w.win) != null) return null;
+    return w.win;
+}
+
 /// What to tell Neovim about focus.
 pub const Focus = union(enum) {
     /// Nothing new, or no pane has said.
@@ -312,5 +325,30 @@ test focus {
         defer tp.deinit();
         try tp.init(specs[0..c.focused.len]);
         try testing.expectEqual(c.want, focus(&tp.panes, c.told, c.waited));
+    }
+}
+
+test enteredWithoutWinEnter {
+    const float: Grids.Win = .{ .win = 1003, .kind = .float };
+    const cases = [_]struct {
+        name: []const u8,
+        /// The window the cursor's grid shows; null for grid 1.
+        cursor: ?Grids.Win,
+        entered: []const i64 = &.{},
+        want: ?i64,
+    }{
+        .{ .name = "in a float opened with autocommands off", .cursor = float, .want = 1003 },
+        .{ .name = "in a float WinEnter told us of", .cursor = float, .entered = &.{ 1001, 1003 }, .want = null },
+        .{ .name = "in a float that can't take focus, as noice's command line", .cursor = .{ .win = 1003, .kind = .float, .float = .{ .focusable = false } }, .want = null },
+        .{ .name = "in the popup menu", .cursor = .{ .win = -1, .kind = .float }, .want = null },
+        .{ .name = "in a window with a pane", .cursor = ext(1000), .want = null },
+        .{ .name = "on grid 1, as on the command line", .cursor = null, .want = null },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.name});
+        var grids = try testGrids(if (c.cursor) |w| &.{ ext(1000), w } else &.{ext(1000)});
+        defer grids.deinit(testing.allocator);
+        grids.cursor_grid = if (c.cursor != null) 3 else 1;
+        try testing.expectEqual(c.want, enteredWithoutWinEnter(&grids, c.entered));
     }
 }

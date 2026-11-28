@@ -355,6 +355,7 @@ fn onNvim(self: *Daemon) !void {
             var params = n.params;
             if (std.mem.eql(u8, n.method, "redraw")) {
                 if (try self.grids.applyRedraw(self.gpa, &params)) {
+                    self.noteEnteredWithoutWinEnter();
                     try self.reconcile();
                     try self.draw();
                 }
@@ -504,6 +505,15 @@ fn onEnteredFloat(self: *Daemon, win: i64) !void {
     try self.reconcileLayers();
     try self.nvim_session.client.flush();
     try self.draw();
+}
+
+/// The cursor is in a float entered with autocommands off, as
+/// `policy.enteredWithoutWinEnter` decides: count it as entered, so the reconcile
+/// after this flush gives its group a floating pane, focused once Rex makes it.
+fn noteEnteredWithoutWinEnter(self: *Daemon) void {
+    const win = policy.enteredWithoutWinEnter(&self.grids, self.nvim_session.enteredFloats()) orelse return;
+    self.nvim_session.noteEntered(win);
+    self.nvim_session.current_float = win;
 }
 
 /// Matches panes to windows, as `policy.reconcile` decides: panes whose
