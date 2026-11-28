@@ -230,6 +230,26 @@ function M.place_group(tops, row, col, w, h)
       end
     end
   end
+  -- an fzf-lua picker, its list and preview two editor floats, lays itself
+  -- out again from its winopts, borders included. Only through its
+  -- internals: there's no public way to resize it. It reads a size or place
+  -- of 1 or less as a fraction of the screen, so make those whole cells
+  -- some other way: a size is never under 2, and a row or col of 1 becomes
+  -- the fraction that rounds down to 1.
+  local okf, FzfWin = pcall(require, 'fzf-lua.win')
+  local fzf = okf and type(FzfWin) == 'table' and FzfWin.__SELF and FzfWin.__SELF()
+  if fzf and fzf._o and fzf._o.winopts and (set[fzf.fzf_winid] or set[fzf.preview_winid]) then
+    local o = fzf._o.winopts
+    local function cell(v, room) return v == 1 and 1.5 / math.max(room, 2) or v end
+    o.width, o.height = math.max(w, 2), math.max(h, 2)
+    o.row = cell(row, vim.o.lines - o.height)
+    o.col = cell(col, vim.o.columns - o.width)
+    -- where the pane is, not by the cursor, if that's what the user set
+    o.relative = 'editor'
+    pcall(fzf.redraw, fzf)
+    pcall(vim.cmd.redraw)
+    return
+  end
   -- one float on its own: set where it goes outright. Not by how far it is
   -- from there: Neovim keeps a float on the screen, so where it shows can
   -- differ from its config, and moving the config by that much never lands.
