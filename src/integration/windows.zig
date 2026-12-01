@@ -505,12 +505,17 @@ test "'cmdheight' is reported at setup and when it changes" {
 
 /// A Neovim run with `extra` args, its Lua set up.
 fn optionsHarness(buf: []u8, comptime extra: []const []const u8) !Harness {
+    return uiHarness(buf, extra, .{ .ext_multigrid = true });
+}
+
+/// A Neovim run with `extra` args, attached with `ui`, its Lua set up.
+fn uiHarness(buf: []u8, comptime extra: []const []const u8, ui: nvim.Nvim.UiOptions) !Harness {
     var h: Harness = .{ .nvim_client = nvim.Nvim.spawn(testing.io, &[_][]const u8{ "nvim", "--clean", "--embed", "-n" } ++ extra, buf) catch |err| switch (err) {
         error.FileNotFound => return testing_nvim.notInstalled(),
         else => return err,
     } };
     errdefer h.deinit();
-    try h.nvim_client.uiAttach(60, 10, .{ .ext_multigrid = true });
+    try h.nvim_client.uiAttach(60, 10, ui);
     h.chan_id = try nvim.windows.askChannel(&h.nvim_client);
     try h.nvim_client.flush();
     // a test may end on the first options sent. Closing Neovim's stdin while
@@ -614,4 +619,47 @@ test "'winborder' leaves panes borderless" {
     try h.input(":close<CR>");
     try testing.expect(try h.until(reopened));
     try testing.expectEqual(cols, gridWidth(&h, h.lastCurrent()));
+}
+
+fn sentToTerminal(x: *Harness, comptime want: []const u8) bool {
+    return std.mem.indexOf(u8, x.terminal_out.items, want) != null;
+}
+
+test "clipboard: with no tool, a copy goes to the terminal as OSC 52" {
+    // Neovim always uses pbcopy on macOS, without looking for it
+    if (@import("builtin").os.tag == .macos) return error.SkipZigTest;
+    var buf: [1024]u8 = undefined;
+    // a PATH with nothing on it: no wl-copy or xclip to find
+    var h = try uiHarness(&buf, &.{ "--cmd", "let $PATH = '/nonexistent'" }, .{ .ext_multigrid = true, .stdout_tty = true });
+    defer h.deinit();
+    try h.input("ihello<Esc>\"+yy");
+    // "hello\n" in base64: yy copies the line
+    try testing.expect(try h.until(struct {
+        fn f(x: *Harness) bool {
+            return sentToTerminal(x, "\x1b]52;c;aGVsbG8K\x1b\\");
+        }
+    }.f));
+    // pasting gives back the copy, without asking the terminal
+    h.terminal_out.clearRetainingCapacity();
+    try h.input("\"+p");
+    try testing.expect(try h.until(struct {
+        fn f(x: *Harness) bool {
+            return rowStarts(x, x.wins[0], 1, "hello");
+        }
+    }.f));
+    try testing.expect(!sentToTerminal(&h, "\x1b]52;c;?"));
+}
+
+test "clipboard: the user's g:clipboard wins" {
+    var buf: [1024]u8 = undefined;
+    var h = try uiHarness(&buf, &.{ "--cmd", "let $PATH = '/nonexistent' | let g:clipboard = 'osc52'" }, .{ .ext_multigrid = true, .stdout_tty = true });
+    defer h.deinit();
+    // Neovim's own OSC 52 provider asks the terminal for the clipboard,
+    // where neorex's gives back its last copy
+    try h.input("\"+p");
+    try testing.expect(try h.until(struct {
+        fn f(x: *Harness) bool {
+            return sentToTerminal(x, "\x1b]52;c;?");
+        }
+    }.f));
 }

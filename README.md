@@ -251,6 +251,16 @@ If no connected Rex app can show a prompt, Neovim asks instead. Anything else
 that stops Rex asking, such as Rex already asking something or its config not
 loading neorex's actions, shows a message and asks nothing.
 
+## Clipboard
+
+When Neovim finds no clipboard tool (`wl-copy`, `xclip`, `pbcopy`...), as on a
+remote Rex server, neorex copies through Rex instead: yanks to `+` and `*`
+(every yank, with `clipboard=unnamedplus`) reach your system clipboard with
+OSC 52. Rex doesn't answer OSC 52 clipboard reads, so `"+p` pastes what you
+last copied in Neovim. To paste from the system clipboard, use Rex's paste.
+
+Setting `g:clipboard` yourself turns this off.
+
 ## Current limitations
 
 - The `<C-w>` resize, swap and move commands do nothing. Use Rex's own pane
