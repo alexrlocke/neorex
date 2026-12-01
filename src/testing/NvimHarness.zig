@@ -26,12 +26,15 @@ options: nvim.Options = .default,
 options_sent: u32 = 0,
 problems_buf: [512]u8 = undefined,
 problems: []const u8 = "",
+/// Everything `ui_send` gave for the terminal, for a UI with `stdout_tty`.
+terminal_out: std.ArrayList(u8) = .empty,
 
 pub fn deinit(h: *NvimHarness) void {
     h.grids.deinit(testing.allocator);
     h.notes.deinit(testing.allocator);
     for (h.titles.values()) |t| testing.allocator.free(t);
     h.titles.deinit(testing.allocator);
+    h.terminal_out.deinit(testing.allocator);
     h.nvim_client.deinit(testing.allocator);
 }
 
@@ -48,6 +51,7 @@ pub fn until(h: *NvimHarness, comptime done: fn (*NvimHarness) bool) !bool {
                 var params = n.params;
                 if (std.mem.eql(u8, n.method, "redraw")) {
                     _ = try h.grids.applyRedraw(gpa, &params);
+                    try h.terminal_out.appendSlice(gpa, h.grids.terminalOutput());
                 } else if (std.mem.eql(u8, n.method, nvim.Options.method)) {
                     var problems: std.Io.Writer = .fixed(&h.problems_buf);
                     h.options = try nvim.Options.decode(&params, &problems);

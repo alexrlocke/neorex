@@ -101,6 +101,10 @@ pub const UiOptions = struct {
     ext_termcolors: bool = false,
     /// A grid per window; see `Grids`.
     ext_multigrid: bool = false,
+    /// Says a terminal is behind the UI, so what Lua writes to it with
+    /// `nvim_ui_send`, such as the OSC 52 clipboard's copies, arrives as
+    /// `ui_send` events.
+    stdout_tty: bool = false,
 };
 
 /// Attaches as a UI of `cols` x `rows` and flushes.
@@ -109,7 +113,7 @@ pub fn uiAttach(self: *Nvim, cols: u32, rows: u32, options: UiOptions) !void {
     _ = try self.request("nvim_ui_attach", 3);
     try msgpack.writeInt(w, cols);
     try msgpack.writeInt(w, rows);
-    try msgpack.writeMapHeader(w, 4);
+    try msgpack.writeMapHeader(w, 5);
     try msgpack.writeStr(w, "ext_linegrid");
     try msgpack.writeBool(w, true);
     try msgpack.writeStr(w, "rgb");
@@ -118,6 +122,8 @@ pub fn uiAttach(self: *Nvim, cols: u32, rows: u32, options: UiOptions) !void {
     try msgpack.writeBool(w, options.ext_termcolors);
     try msgpack.writeStr(w, "ext_multigrid");
     try msgpack.writeBool(w, options.ext_multigrid);
+    try msgpack.writeStr(w, "stdout_tty");
+    try msgpack.writeBool(w, options.stdout_tty);
     try self.flush();
     self.ui_size = .{ cols, rows };
 }

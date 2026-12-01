@@ -354,7 +354,9 @@ fn onNvim(self: *Daemon) !void {
         .notification => |n| {
             var params = n.params;
             if (std.mem.eql(u8, n.method, "redraw")) {
-                if (try self.grids.applyRedraw(self.gpa, &params)) {
+                const flushed = try self.grids.applyRedraw(self.gpa, &params);
+                try self.sendToTerminal(self.grids.terminalOutput());
+                if (flushed) {
                     self.noteEnteredWithoutWinEnter();
                     try self.reconcile();
                     try self.draw();
@@ -401,6 +403,21 @@ fn onNvim(self: *Daemon) !void {
             }
         },
     };
+}
+
+/// Writes what Neovim sent for its terminal with `nvim_ui_send`, such as an
+/// OSC 52 copy, to the focused pane's terminal, which Rex reads it from.
+/// Before there's one, any pane's will do.
+fn sendToTerminal(self: *Daemon, bytes: []const u8) !void {
+    if (bytes.len == 0) return;
+    const p = blk: {
+        if (self.focusedPane()) |f| if (f.terminal_surface != null) break :blk f;
+        for (self.panes.list.items) |*q| if (q.terminal_surface != null) break :blk q;
+        return;
+    };
+    const s = p.terminal_surface.?;
+    s.terminal.writer.writeAll(bytes) catch return self.paneGone(p);
+    s.terminal.flush() catch return self.paneGone(p);
 }
 
 /// The Lua sent `vim.g.neorex_config`: say what's wrong with it, and do

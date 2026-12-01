@@ -483,6 +483,40 @@ if vim.v.vim_did_enter == 0 then
 end
 report_options()
 
+-- With no clipboard tool (wl-copy, xclip, pbcopy...) and no g:clipboard of
+-- the user's, copy through the terminal: the daemon writes OSC 52 to the
+-- focused pane and Rex puts it on the clipboard. Rex doesn't answer OSC 52
+-- reads, so pasting gives back what was copied here last instead of hanging.
+-- Only after init, so a g:clipboard set there wins.
+local function default_clipboard()
+  if vim.g.clipboard ~= nil or vim.fn['provider#clipboard#Executable']() ~= '' then return end
+  local osc52 = require('vim.ui.clipboard.osc52')
+  local last = {}
+  local function copy(reg)
+    local send = osc52.copy(reg)
+    return function(lines, regtype)
+      last[reg] = { lines, regtype }
+      send(lines)
+    end
+  end
+  local function paste(reg)
+    return function() return last[reg] or {} end
+  end
+  vim.g.clipboard = {
+    name = 'neorex',
+    copy = { ['+'] = copy('+'), ['*'] = copy('*') },
+    paste = { ['+'] = paste('+'), ['*'] = paste('*') },
+  }
+  -- the provider has looked already and found nothing: look again
+  vim.g.loaded_clipboard_provider = nil
+  vim.cmd.runtime('autoload/provider/clipboard.vim')
+end
+if vim.v.vim_did_enter == 0 then
+  api.nvim_create_autocmd('VimEnter', { group = group, once = true, callback = default_clipboard })
+else
+  default_clipboard()
+end
+
 -- keep Rex's copy of neorex's actions (runtime/rex/neorex.lua) current
 pcall(function() require('neorex.prompt').install() end)
 

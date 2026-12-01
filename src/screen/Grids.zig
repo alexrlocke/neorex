@@ -20,6 +20,9 @@ cursor_grid: u32 = 1,
 /// The message grid, drawn over grid 1 from `msg_row` down.
 msg_grid: ?u32 = null,
 msg_row: u32 = 0,
+/// Bytes `ui_send` gave for the terminal in the last `applyRedraw`, such
+/// as an OSC 52 copy.
+terminal_out: std.ArrayList(u8) = .empty,
 
 pub const Win = struct {
     /// Neovim's window handle; -1 for the popup menu.
@@ -84,7 +87,13 @@ pub fn deinit(self: *Grids, gpa: Allocator) void {
     self.grids.deinit(gpa);
     self.wins.deinit(gpa);
     self.style.deinit(gpa);
+    self.terminal_out.deinit(gpa);
     self.* = undefined;
+}
+
+/// The bytes `ui_send` gave in the last `applyRedraw`, for the terminal.
+pub fn terminalOutput(self: *const Grids) []const u8 {
+    return self.terminal_out.items;
 }
 
 /// Grid `id`, if it exists. Valid until the next `applyRedraw`.
@@ -173,6 +182,7 @@ pub fn msgRows(self: *const Grids) u32 {
 /// with `flush`, so it's time to draw.
 pub fn applyRedraw(self: *Grids, gpa: Allocator, params: *msgpack.Decoder) !bool {
     var flushed = false;
+    self.terminal_out.clearRetainingCapacity();
     // [[name, args, args, ...], ...]
     const events = try msgpack.expectArray(params);
     for (0..events) |_| {
@@ -213,6 +223,7 @@ const Event = enum {
     mode_change,
     busy_start,
     busy_stop,
+    ui_send,
     flush,
 };
 
@@ -326,6 +337,11 @@ fn apply(self: *Grids, gpa: Allocator, event: Event, d: *msgpack.Decoder, len: u
         .hl_attr_define, .default_colors_set, .mode_info_set, .mode_change, .busy_start, .busy_stop => {
             const e = std.meta.stringToEnum(Style.Event, @tagName(event)).?;
             return self.style.apply(gpa, e, d, len);
+        },
+        .ui_send => {
+            if (len < 1) return error.BadMessage;
+            try self.terminal_out.appendSlice(gpa, try msgpack.expectStr(d));
+            return 1;
         },
         .flush => return 0,
     }
@@ -664,6 +680,33 @@ test "unknown events are skipped" {
         }
     }.f);
     try testing.expect(!flushed);
+}
+
+test "ui_send collects bytes for the terminal" {
+    var gs: Grids = .{};
+    defer gs.deinit(testing.allocator);
+    const flushed = try applyTest(&gs, struct {
+        fn f(w: *Writer) !void {
+            // ["ui_send", ["\x1b]52;c;aGk=\x1b\\"], ["b"]]
+            try msgpack.writeArrayHeader(w, 1);
+            try msgpack.writeArrayHeader(w, 3);
+            try msgpack.writeStr(w, "ui_send");
+            try msgpack.writeArrayHeader(w, 1);
+            try msgpack.writeStr(w, "\x1b]52;c;aGk=\x1b\\");
+            try msgpack.writeArrayHeader(w, 1);
+            try msgpack.writeStr(w, "b");
+        }
+    }.f);
+    try testing.expect(!flushed);
+    try testing.expectEqualStrings("\x1b]52;c;aGk=\x1b\\b", gs.terminalOutput());
+    // the next redraw starts afresh
+    _ = try applyTest(&gs, struct {
+        fn f(w: *Writer) !void {
+            try msgpack.writeArrayHeader(w, 1);
+            try ev(w, "flush", &.{});
+        }
+    }.f);
+    try testing.expectEqualStrings("", gs.terminalOutput());
 }
 
 /// `["win_float_pos", [grid, win, anchor, anchor_grid, row, col, true, zindex, compindex, screen_row, screen_col]]`
