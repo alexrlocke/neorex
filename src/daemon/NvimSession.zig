@@ -47,7 +47,7 @@ pub fn enteredFloats(self: *const NvimSession) []const i64 {
 
 /// Attaches as Neovim's UI at `cols` x `rows` and asks for our channel.
 pub fn attachUi(self: *NvimSession, cols: u32, rows: u32) !void {
-    try self.client.uiAttach(cols, rows, .{ .ext_termcolors = true, .ext_multigrid = true, .stdout_tty = true });
+    try self.client.uiAttach(cols, rows, .{ .ext_termcolors = true, .ext_multigrid = true, .stdout_tty = true, .stdin_tty = true });
     self.channel_req = try nvim.windows.askChannel(self.client);
     try self.client.flush();
 }

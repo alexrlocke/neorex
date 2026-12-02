@@ -105,6 +105,9 @@ pub const UiOptions = struct {
     /// `nvim_ui_send`, such as the OSC 52 clipboard's copies, arrives as
     /// `ui_send` events.
     stdout_tty: bool = false,
+    /// Says the user types into that terminal, so plugins that check for
+    /// piped input, such as dashboards, don't take it for a pipe.
+    stdin_tty: bool = false,
 };
 
 /// Attaches as a UI of `cols` x `rows` and flushes.
@@ -113,7 +116,7 @@ pub fn uiAttach(self: *Nvim, cols: u32, rows: u32, options: UiOptions) !void {
     _ = try self.request("nvim_ui_attach", 3);
     try msgpack.writeInt(w, cols);
     try msgpack.writeInt(w, rows);
-    try msgpack.writeMapHeader(w, 5);
+    try msgpack.writeMapHeader(w, 6);
     try msgpack.writeStr(w, "ext_linegrid");
     try msgpack.writeBool(w, true);
     try msgpack.writeStr(w, "rgb");
@@ -124,6 +127,8 @@ pub fn uiAttach(self: *Nvim, cols: u32, rows: u32, options: UiOptions) !void {
     try msgpack.writeBool(w, options.ext_multigrid);
     try msgpack.writeStr(w, "stdout_tty");
     try msgpack.writeBool(w, options.stdout_tty);
+    try msgpack.writeStr(w, "stdin_tty");
+    try msgpack.writeBool(w, options.stdin_tty);
     try self.flush();
     self.ui_size = .{ cols, rows };
 }
