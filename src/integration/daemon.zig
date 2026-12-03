@@ -53,8 +53,9 @@ test "the daemon ends cleanly and leaves no files behind" {
     const cases = [_]struct {
         name: []const u8,
         end: enum { quit_neovim, close_pane_in_rex },
-        /// The pane stays open, so the daemon puts its terminal back as it
-        /// found it, ready for the shell.
+        /// The pane stays open, so the daemon clears the title it gave the
+        /// terminal and puts the terminal back as it found it, ready for
+        /// the shell.
         restores_terminal: bool,
     }{
         .{ .name = "Neovim quits", .end = .quit_neovim, .restores_terminal = true },
@@ -69,6 +70,9 @@ test "the daemon ends cleanly and leaves no files behind" {
 
         const first = try server.openWindow(neorex_argv);
         try server.waitForOutput(first, empty_window);
+        // The daemon titles the terminal after its window's file, which
+        // has no name yet.
+        try server.waitForOutput(first, title(empty_window));
 
         switch (c.end) {
             .quit_neovim => try server.typeInto(first, ":qa!\r"),
@@ -89,8 +93,20 @@ test "the daemon ends cleanly and leaves no files behind" {
                 return true;
             }
         }.done);
-        if (c.restores_terminal) try testing.expect(server.blocks.items[first].wrote(modes.editor_off));
+        if (c.restores_terminal) {
+            // The daemon clears the title before it puts the terminal back,
+            // so the title is gone when the shell takes over.
+            const out = server.blocks.items[first].output.items;
+            const cleared = std.mem.lastIndexOf(u8, out, title("")) orelse return error.TitleNotCleared;
+            const restored = std.mem.lastIndexOf(u8, out, modes.editor_off) orelse return error.TerminalNotRestored;
+            try testing.expect(cleared < restored);
+        }
     }
+}
+
+/// The escape sequence (OSC 2) that sets a terminal's title to `name`.
+fn title(comptime name: []const u8) []const u8 {
+    return "\x1b]2;" ++ name ++ "\x1b\\";
 }
 
 /// Skips the test when `nvim`, which the daemon runs, isn't installed. With

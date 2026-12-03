@@ -3,6 +3,9 @@
 //! a pane run from a shell shows the running program's title in its header,
 //! not the label. The tab takes the current window's file, unless the user
 //! named it. What outlives us is put back when we exit.
+//!
+//! Titles never writes to a terminal itself. It says which title each
+//! terminal should show (`pendingTitle`), and Daemon writes it.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -98,7 +101,8 @@ fn readLaunchLabel(self: *Titles, gpa: Allocator, panes: *const Panes, layer: st
 }
 
 /// Names every pane after its window's file, and the tab after the
-/// current window's, where they changed.
+/// current window's, where they changed. Rex labels are sent here. Terminal
+/// titles are left for the caller to write, as `pendingTitle` gives them.
 pub fn sync(self: *Titles, gpa: Allocator, panes: *Panes, rex_session: *rex.Session, current_win: i64) !void {
     for (panes.list.items) |*p| try self.syncPane(gpa, p, rex_session);
     try self.syncWindow(gpa, rex_session, current_win);
@@ -121,12 +125,6 @@ fn syncPane(self: *Titles, gpa: Allocator, p: *Pane, rex_session: *rex.Session) 
         try rex_session.setBlockLabel(b, label);
         p.labeled = true;
     };
-    if (!p.titled) if (p.terminal_surface) |s| {
-        // the next draw finds a terminal that's gone
-        writeTitle(&s.terminal.writer, label) catch {};
-        s.terminal.flush() catch {};
-        p.titled = true;
-    };
 }
 
 fn syncWindow(self: *Titles, gpa: Allocator, rex_session: *rex.Session, current_win: i64) !void {
@@ -140,21 +138,32 @@ fn syncWindow(self: *Titles, gpa: Allocator, rex_session: *rex.Session, current_
     try rex_session.setWindowLabel(label);
 }
 
-/// Puts back what outlives us: the launching pane's label and title, and
-/// the tab's default name.
-pub fn restore(self: *Titles, panes: *Panes, rex_session: *rex.Session) void {
-    if (self.window_label != null and !self.window_named) rex_session.setWindowLabel("") catch {};
-    const p = panes.byId(startup_pane_id) orelse return;
-    if (p.closing == .rex_pane_closed) return;
-    // the shell sets its own title again at its next prompt
-    if (p.titled) if (p.terminal_surface) |s| writeTitle(&s.terminal.writer, "") catch {};
-    if (!p.labeled) return;
-    const block: []const u8 = if (p.rex_block) |*b| b else return;
-    rex_session.setBlockLabel(block, self.launch_label orelse "") catch {};
+/// The title that pane `p`'s terminal should show but doesn't yet, or null
+/// if there's none to write. `sync` picks it from the pane's window. The
+/// caller writes it with `writeTitle`, then sets `p.titled`. Floating panes
+/// and closing panes get no title.
+pub fn pendingTitle(p: *const Pane) ?[]const u8 {
+    if (p.titled or p.layer != null or p.closing != null) return null;
+    return p.label;
 }
 
-/// OSC 2. `title` has no control characters: the Lua strips them.
-fn writeTitle(w: *std.Io.Writer, title: []const u8) !void {
+/// Puts back what outlives us: the tab's default name, and the label of
+/// the pane `neorex` was run in. Returns true if that pane's terminal
+/// still shows the title we gave it. The caller should then clear it with
+/// `writeTitle(w, "")` before putting the terminal back. The shell sets
+/// its own title again at its next prompt.
+pub fn restore(self: *Titles, panes: *Panes, rex_session: *rex.Session) bool {
+    if (self.window_label != null and !self.window_named) rex_session.setWindowLabel("") catch {};
+    const p = panes.byId(startup_pane_id) orelse return false;
+    if (p.closing == .rex_pane_closed) return false;
+    if (p.labeled) if (p.rex_block) |*b| rex_session.setBlockLabel(b, self.launch_label orelse "") catch {};
+    return p.titled;
+}
+
+/// Writes the escape sequence (OSC 2) that sets a terminal's title to
+/// `title`. `title` must have no control characters. The Lua strips them
+/// from file names before sending them.
+pub fn writeTitle(w: *std.Io.Writer, title: []const u8) !void {
     try w.print("\x1b]2;{s}\x1b\\", .{title});
 }
 

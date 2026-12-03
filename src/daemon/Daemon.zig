@@ -36,6 +36,10 @@ exe: []const u8,
 sock: []const u8,
 grids: screen.Grids = .{},
 panes: Panes = .{},
+/// The terminal of each pane whose helper has connected, found by pane id.
+/// Daemon owns them. `connectPane` adds a pane's terminal, and
+/// `removePane` or `deinit` hangs it up.
+surfaces: std.AutoHashMapUnmanaged(u32, *Surface) = .empty,
 rex_session: rex.Session,
 nvim_session: NvimSession,
 changes: WindowChanges = .{},
@@ -51,11 +55,33 @@ pub const StopReason = enum { nvim_exited, pane_gone, signal };
 
 /// What a loop event's token names; pane tokens fall in `_`.
 pub const Token = enum(usize) { signal, nvim_socket, helper_listener, rex_socket, focus_timer, layout_timer, _ };
-pub const PaneEvent = struct { pane: *Pane, fd: Pane.PaneFd };
+
+/// The first pane token. Every fixed token is below it, so the two never
+/// clash.
+const pane_token_base = 8;
 
 comptime {
     // the fixed tokens must stay below the pane tokens
-    for (@typeInfo(Token).@"enum".field_values) |v| std.debug.assert(v < Pane.token_base);
+    for (@typeInfo(Token).@"enum".field_values) |v| std.debug.assert(v < pane_token_base);
+}
+
+/// Which of a pane's two file descriptors a loop event came from.
+const PaneFd = enum(u1) { helper_socket, terminal };
+
+/// The loop token for file descriptor `source_fd` of pane `id`. It holds the
+/// pane's id rather than a pointer, so an event that arrives after the pane
+/// is removed can't reach freed memory.
+fn paneToken(id: u32, source_fd: PaneFd) usize {
+    return pane_token_base + 2 * @as(usize, id) + @backingInt(source_fd);
+}
+
+/// The pane id and file descriptor that `paneToken` made `token` from. The
+/// pane may have been removed since, so look it up by id.
+fn decodePaneToken(token: usize) struct { id: u32, source_fd: PaneFd } {
+    return .{
+        .id = @intCast((token - pane_token_base) / 2),
+        .source_fd = @fromBackingInt(@intCast((token - pane_token_base) % 2)),
+    };
 }
 
 /// The id `Pane.startup` gives the pane neorex was run in.
@@ -74,10 +100,18 @@ const layout_wait_ms = 1000;
 const layer_frame = [2]i32{ 3, 2 };
 
 pub fn deinit(self: *Daemon) void {
-    // before the panes hang up: the launching pane outlives us
-    self.titles.restore(&self.panes, &self.rex_session);
+    // The launching pane stays open after we exit, so clear the title we
+    // gave its terminal before the terminal is put back below.
+    if (self.titles.restore(&self.panes, &self.rex_session)) if (self.surfaces.get(startup_pane_id)) |s| Titles.writeTitle(&s.terminal.writer, "") catch {};
     self.titles.deinit(self.gpa);
-    self.panes.deinit(self.gpa, self.io);
+    // Hang up every pane still open. Unlike `removePane`, this leaves their
+    // file descriptors in the loop. The loop is closed straight after, which
+    // drops them all.
+    for (self.panes.list.items) |p| if (self.surfaces.get(p.id)) |s| {
+        s.destroy(self.gpa, self.io, p.closing != .rex_pane_closed);
+    };
+    self.surfaces.deinit(self.gpa);
+    self.panes.deinit(self.gpa);
     self.grids.deinit(self.gpa);
     self.changes.deinit(self.gpa);
     self.rex_layout.deinit(self.gpa);
@@ -85,15 +119,15 @@ pub fn deinit(self: *Daemon) void {
     self.* = undefined;
 }
 
-/// Adds the launcher's pane, already connected, and starts talking to
-/// Neovim and Rex.
-pub fn start(self: *Daemon, launch_pane: Pane) !void {
+/// Adds the pane `neorex` was run in, then starts talking to Neovim and
+/// Rex. `block` is the pane's Rex block, or null without REX_BLOCK.
+/// `surface` is its terminal, which Daemon owns from then on.
+pub fn start(self: *Daemon, block: ?Pane.RexBlock, surface: *Surface) !void {
     // only ever called on startup
     std.debug.assert(self.panes.list.items.len == 0);
 
-    const pane = try self.panes.add(self.gpa, launch_pane);
-
-    try pane.registerWith(self.loop);
+    const pane = try self.panes.add(self.gpa, .startup(block));
+    try self.connectPane(pane, surface);
     const cols, const rows = pane.terminal_size.?;
     try self.nvim_session.attachUi(cols, rows);
     try self.rex_session.attach();
@@ -162,6 +196,13 @@ fn handle(self: *Daemon, e: Loop.Event) !void {
 fn afterBatch(self: *Daemon) !void {
     try self.sendFocus(false);
     try self.titles.sync(self.gpa, &self.panes, &self.rex_session, self.nvim_session.current_win);
+    for (self.panes.list.items) |*p| if (Titles.pendingTitle(p)) |title| if (self.surfaces.get(p.id)) |s| {
+        // Errors are ignored: if the terminal is gone, the next draw finds
+        // out and closes the pane.
+        Titles.writeTitle(&s.terminal.writer, title) catch {};
+        s.terminal.flush() catch {};
+        p.titled = true;
+    };
 }
 
 fn sendFocus(self: *Daemon, waited: bool) !void {
@@ -186,11 +227,10 @@ fn accept(self: *Daemon, server: *net.Server) !void {
         std.debug.print("neorex daemon: a helper for a pane that's gone\n", .{});
         return hello.close(self.io);
     };
-    pane.connect(Surface.create(self.gpa, hello.stream, hello.tty) catch |err| {
+    try self.connectPane(pane, Surface.create(self.gpa, hello.stream, hello.tty) catch |err| {
         hello.close(self.io);
         return err;
     });
-    try pane.registerWith(self.loop);
     if (pane.awaiting_layout) {
         if (!std.mem.eql(u32, &pane.terminal_size.?, &sizing.rex_default_size)) {
             pane.awaiting_layout = false;
@@ -200,6 +240,32 @@ fn accept(self: *Daemon, server: *net.Server) !void {
     if (pane.layer != null) try self.refit(pane);
     try self.nvim_session.client.flush();
     try self.draw();
+}
+
+/// Gives pane `p` its terminal, `surface`, once the pane's helper has
+/// connected, and starts watching the terminal and the helper's socket for
+/// events. Daemon owns `surface` from then on.
+fn connectPane(self: *Daemon, p: *Pane, surface: *Surface) !void {
+    try self.surfaces.put(self.gpa, p.id, surface);
+    p.terminal_size = .{ surface.view.cols, surface.view.rows };
+    try self.loop.addRead(surface.helper_socket.socket.handle, paneToken(p.id, .helper_socket));
+    try self.loop.addRead(surface.terminal.fd, paneToken(p.id, .terminal));
+}
+
+/// Hangs up pane `i` and forgets it. Its file descriptors leave the loop
+/// before they're closed. Its terminal is put back as we found it, unless
+/// Rex already closed the pane, so set the pane's `closing` first.
+fn removePane(self: *Daemon, i: usize) void {
+    const p = &self.panes.list.items[i];
+    if (self.surfaces.fetchRemove(p.id)) |kv| {
+        const s = kv.value;
+        // Removing a file descriptor fails only if it was never added, as
+        // when `connectPane` failed partway, so failures are ignored.
+        self.loop.remove(s.helper_socket.socket.handle) catch {};
+        self.loop.remove(s.terminal.fd) catch {};
+        s.destroy(self.gpa, self.io, p.closing != .rex_pane_closed);
+    }
+    self.panes.remove(self.gpa, i);
 }
 
 /// The app never resized a new split, or Rex a floating pane we asked it
@@ -219,7 +285,7 @@ fn layoutWaitOver(self: *Daemon) !void {
 // Decode pane info from token, get the pane object, forward to
 // terminal or helper_socket handler depending on which fd the event came from
 fn onPane(self: *Daemon, pane_token: usize) !void {
-    const decoded = Pane.decodeToken(pane_token);
+    const decoded = decodePaneToken(pane_token);
     // pane might be gone
     const pane = self.panes.byId(decoded.id) orelse return;
     switch (decoded.source_fd) {
@@ -230,7 +296,7 @@ fn onPane(self: *Daemon, pane_token: usize) !void {
 
 fn onHelper(self: *Daemon, pane: *Pane) !void {
     var buf: [64]u8 = undefined;
-    const surface = pane.terminal_surface.?;
+    const surface = self.surfaces.get(pane.id).?;
     const n = std.posix.read(surface.helper_socket.socket.handle, &buf) catch 0;
     if (n == 0) return self.paneGone(pane);
 
@@ -242,7 +308,7 @@ fn onHelper(self: *Daemon, pane: *Pane) !void {
 }
 
 fn handleResize(self: *Daemon, pane: *Pane) !void {
-    const surface = pane.terminal_surface.?;
+    const surface = self.surfaces.get(pane.id).?;
     const window_size = surface.terminal.size() catch return self.paneGone(pane);
     pane.awaiting_layout = false;
     surface.view.resize(window_size.col, window_size.row);
@@ -257,7 +323,7 @@ fn handleResize(self: *Daemon, pane: *Pane) !void {
 
 fn onInput(self: *Daemon, pane: *Pane) !void {
     var buf: [4096]u8 = undefined;
-    const surface = pane.terminal_surface.?;
+    const surface = self.surfaces.get(pane.id).?;
     const n = std.posix.read(surface.terminal.fd, &buf) catch 0;
     if (n == 0) return self.paneGone(pane);
 
@@ -333,7 +399,7 @@ fn paneGone(self: *Daemon, p: *Pane) !void {
     const i = self.panes.indexOf(p.id).?;
     if (p.layer) |l| {
         // closed in Rex: close its floats, which the plugin notices
-        self.panes.remove(self.gpa, self.io, self.loop, i);
+        self.removePane(i);
         for (l.group.topGrids()) |top| if (self.grids.winOn(top)) |w| try nvim.windows.close(self.nvim_session.client, w.win);
         try self.nvim_session.client.flush();
         return;
@@ -343,7 +409,7 @@ fn paneGone(self: *Daemon, p: *Pane) !void {
         return;
     }
     const maybe_win = p.neovim_window_handle;
-    self.panes.remove(self.gpa, self.io, self.loop, i);
+    self.removePane(i);
     const win = maybe_win orelse return;
     try self.changes.markClosing(self.gpa, win);
     try nvim.windows.close(self.nvim_session.client, win);
@@ -427,7 +493,7 @@ fn sendToTerminal(self: *Daemon, bytes: []const u8) !void {
         for (self.panes.list.items) |*q| if (q.connected()) break :blk q;
         return;
     };
-    const s = p.terminal_surface.?;
+    const s = self.surfaces.get(p.id).?;
     s.terminal.writer.writeAll(bytes) catch return self.paneGone(p);
     s.terminal.flush() catch return self.paneGone(p);
 }
@@ -559,7 +625,7 @@ fn reconcile(self: *Daemon) !void {
         // "exited". Before Rex answers there's no block yet, and
         // onSplitMade closes it.
         if (self.panes.list.items[i].rex_block) |*b| try self.rex_session.closeBlock(b);
-        self.panes.remove(self.gpa, self.io, self.loop, i);
+        self.removePane(i);
     }
     if (todo.stop) return self.stop(.pane_gone);
     for (todo.adopt.items) |win| {
@@ -746,7 +812,7 @@ fn reconcileLayers(self: *Daemon) !void {
             // without an id Rex hasn't answered yet: the answer closes it
             if (l.id) |*id| try self.rex_session.closeLayer(id);
             if (p.closing == null) p.closing = .window_closed;
-            self.panes.remove(self.gpa, self.io, self.loop, i);
+            self.removePane(i);
             continue;
         };
         l.group = g.*;
@@ -935,7 +1001,7 @@ fn draw(self: *Daemon) !void {
         i -= 1;
         // backwards, so removing this pane leaves the ones still to draw in place
         const p = &self.panes.list.items[i];
-        const s = p.terminal_surface orelse continue;
+        const s = self.surfaces.get(p.id) orelse continue;
         // Decisions use `terminal_size`, and drawing uses the view's size,
         // so the two must always match.
         std.debug.assert(std.mem.eql(u32, &p.terminal_size.?, &.{ s.view.cols, s.view.rows }));
@@ -1019,4 +1085,21 @@ fn focusedPane(self: *const Daemon) ?*Pane {
 fn gridOfPane(self: *const Daemon, pane: *const Pane) ?u32 {
     const win = pane.neovim_window_handle orelse return null;
     return self.grids.gridOf(win);
+}
+
+const testing = std.testing;
+
+test "pane tokens round-trip and never collide" {
+    for ([_]u32{ 0, 1, 7, 100_000 }) |id| {
+        for (std.enums.values(PaneFd)) |fd| {
+            const t = paneToken(id, fd);
+            try testing.expect(t >= pane_token_base);
+            const back = decodePaneToken(t);
+            try testing.expectEqual(id, back.id);
+            try testing.expectEqual(fd, back.source_fd);
+        }
+        try testing.expect(paneToken(id, .helper_socket) != paneToken(id, .terminal));
+        // the next pane's tokens start after this one's
+        try testing.expect(paneToken(id + 1, .helper_socket) > paneToken(id, .terminal));
+    }
 }

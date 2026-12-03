@@ -1,10 +1,9 @@
 //! Links a Rex pane to a Neovim window. The three parts arrive in any
-//! order. A plain value: only the Surface needs a stable address.
+//! order. A plain value that does no I/O. Daemon keeps each pane's
+//! terminal, and keeps `terminal_size` and `terminal_focused` up to date.
 
 const std = @import("std");
 const ids = @import("rex").ids;
-const Surface = @import("Surface.zig");
-const Loop = @import("loop.zig").Loop;
 const FloatGroups = @import("screen").FloatGroups;
 
 const Pane = @This();
@@ -14,10 +13,6 @@ id: u32,
 rex_block: ?RexBlock = null,
 /// Null while a replacement window opens.
 neovim_window_handle: ?NeovimWindowHandle = null,
-/// The pane's terminal, which the pane owns. Only Daemon uses it, to read
-/// from and write to the terminal. Everything else reads `terminal_size`
-/// and `terminal_focused`, which Daemon keeps up to date.
-terminal_surface: ?*Surface = null,
 /// The terminal's size in cells, as columns and rows. Null until the
 /// pane's helper connects.
 terminal_size: ?[2]u32 = null,
@@ -79,7 +74,6 @@ pub const Close = enum {
     rex_pane_closed,
     window_closed,
     request_failed,
-    shutdown,
 };
 
 /// e.g. `<C-w>v`.
@@ -94,24 +88,13 @@ pub fn fromGroup(id: u32, group: FloatGroups.Group) Pane {
 }
 
 /// e.g. Cmd+D. Not used yet.
-pub fn fromRexPane(id: u32, block: RexBlock, surface: *Surface) Pane {
-    var p: Pane = .{ .id = id, .rex_block = block };
-    p.connect(surface);
-    return p;
+pub fn fromRexPane(id: u32, block: RexBlock) Pane {
+    return .{ .id = id, .rex_block = block };
 }
 
 /// The pane `neorex` was run in. `block` is null without REX_BLOCK.
-pub fn startup(block: ?RexBlock, surface: *Surface) Pane {
-    var p: Pane = .{ .id = 0, .rex_block = block };
-    p.connect(surface);
-    return p;
-}
-
-/// Gives the pane its terminal, once the pane's helper connects. The pane
-/// owns `surface` from then on, and frees it in `deinit`.
-pub fn connect(self: *Pane, surface: *Surface) void {
-    self.terminal_surface = surface;
-    self.terminal_size = .{ surface.view.cols, surface.view.rows };
+pub fn startup(block: ?RexBlock) Pane {
+    return .{ .id = 0, .rex_block = block };
 }
 
 /// Whether the pane's helper has connected, so the pane has a terminal.
@@ -156,75 +139,15 @@ pub fn missing(self: Pane) std.EnumSet(Part) {
     });
 }
 
-/// Above Daemon's fixed tokens, so they never clash.
-pub const token_base = 8;
-
-pub const PaneFd = enum(u1) { helper_socket, terminal };
-
-/// Holds the pane id, not a pointer, so a stale event can't reach a freed pane.
-pub fn token(self: *const Pane, source_fd: PaneFd) usize {
-    return token_base + 2 * @as(usize, self.id) + @backingInt(source_fd);
-}
-
-/// The pane may be gone; look it up by id.
-pub fn decodeToken(t: usize) struct { id: u32, source_fd: PaneFd } {
-    return .{
-        .id = @intCast((t - token_base) / 2),
-        .source_fd = @fromBackingInt(@intCast((t - token_base) % 2)),
-    };
-}
-
-/// Hanging up makes the helper exit, and Rex closes the pane.
-pub fn deinit(self: *Pane, gpa: std.mem.Allocator, io: std.Io) void {
-    if (self.terminal_surface) |surface| {
-        surface.destroy(gpa, io, self.closing != .rex_pane_closed);
-    }
+/// Frees the pane's label.
+pub fn deinit(self: *Pane, gpa: std.mem.Allocator) void {
     if (self.label) |l| gpa.free(l);
     self.* = undefined;
-}
-
-/// Give helper and terminal fds to the loop
-pub fn registerWith(self: *Pane, loop: *Loop) !void {
-    const surface = self.terminal_surface.?;
-    try loop.addRead(surface.helper_socket.socket.handle, self.token(.helper_socket));
-    try loop.addRead(surface.terminal.fd, self.token(.terminal));
-}
-
-/// Takes the helper and terminal fds back from the loop: the reverse of
-/// registerWith. Call before deinit closes them. A remove that fails means
-/// that fd was never added (registerWith failed partway), so it's ignored.
-pub fn unregisterFrom(self: *const Pane, loop: *const Loop) void {
-    const surface = self.terminal_surface orelse return;
-    loop.remove(surface.helper_socket.socket.handle) catch {};
-    loop.remove(surface.terminal.fd) catch {};
 }
 
 const testing = std.testing;
 const test_id = "block:01a17fb6-c5b4-7d9c-8e1e-9fd2a65e8a50";
 const test_block: RexBlock = test_id[0..42].*;
-
-test "each constructor starts with the parts it was given" {
-    // The constructors only read the surface's size. These panes are never
-    // freed, so the rest of it can stay undefined.
-    var surface: Surface = .{ .helper_socket = undefined, .terminal = undefined, .view = .init(80, 24) };
-
-    const from_window = fromNeovimWindow(3, 1000);
-    try testing.expectEqual(@as(u32, 3), from_window.id);
-    try testing.expectEqual(@as(i64, 1000), from_window.neovim_window_handle.?);
-    try testing.expect(from_window.missing().eql(.initMany(&.{ .rex_block, .terminal })));
-
-    const from_rex = fromRexPane(4, test_block, &surface);
-    try testing.expectEqual(@as(u32, 4), from_rex.id);
-    try testing.expect(from_rex.missing().eql(.initOne(.neovim_window)));
-
-    const at_startup = startup(test_block, &surface);
-    try testing.expectEqual(@as(u32, 0), at_startup.id);
-    try testing.expectEqual([2]u32{ 80, 24 }, at_startup.terminal_size.?);
-    try testing.expect(at_startup.missing().eql(.initOne(.neovim_window)));
-
-    const without_block = startup(null, &surface);
-    try testing.expect(without_block.missing().eql(.initMany(&.{ .rex_block, .neovim_window })));
-}
 
 test "missing and drawable, for every mix of parts" {
     for (0..8) |bits| {
@@ -280,21 +203,4 @@ test "rexBlock takes 42-byte ids only" {
     try testing.expectError(error.BadRexBlock, rexBlock(test_id[0..41]));
     try testing.expectError(error.BadRexBlock, rexBlock(test_id ++ "0"));
     try testing.expectError(error.BadRexBlock, rexBlock(""));
-}
-
-test "tokens round-trip and never collide" {
-    for ([_]u32{ 0, 1, 7, 100_000 }) |id| {
-        const pane: Pane = .{ .id = id };
-        for (std.enums.values(PaneFd)) |fd| {
-            const t = pane.token(fd);
-            try testing.expect(t >= token_base);
-            const back = decodeToken(t);
-            try testing.expectEqual(id, back.id);
-            try testing.expectEqual(fd, back.source_fd);
-        }
-        try testing.expect(pane.token(.helper_socket) != pane.token(.terminal));
-        // the next pane's tokens start after this one's
-        const next: Pane = .{ .id = id + 1 };
-        try testing.expect(next.token(.helper_socket) > pane.token(.terminal));
-    }
 }

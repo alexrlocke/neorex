@@ -4,7 +4,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Pane = @import("Pane.zig");
-const Loop = @import("loop.zig").Loop;
 const FloatGroups = @import("screen").FloatGroups;
 
 const Panes = @This();
@@ -13,14 +12,9 @@ list: std.ArrayList(Pane) = .empty,
 /// Never reused, so a stale token can't reach a newer pane. 0 is the startup pane.
 next_id: u32 = 1,
 
-/// Hangs up every pane still open. Unlike `remove`, it leaves their fds in
-/// the loop: the loop is torn down straight after, and closing it drops
-/// every registration.
-pub fn deinit(self: *Panes, gpa: Allocator, io: std.Io) void {
-    for (self.list.items) |*p| {
-        if (p.closing == null) p.closing = .shutdown;
-        p.deinit(gpa, io);
-    }
+/// Frees every pane. Their terminals are Daemon's to hang up.
+pub fn deinit(self: *Panes, gpa: Allocator) void {
+    for (self.list.items) |*p| p.deinit(gpa);
     self.list.deinit(gpa);
     self.* = undefined;
 }
@@ -45,12 +39,10 @@ pub fn addForGroup(self: *Panes, gpa: Allocator, g: FloatGroups.Group) !*Pane {
     return p;
 }
 
-/// Takes pane `i`'s fds out of `loop`, hangs it up and forgets it. Set its
-/// `closing` first.
-pub fn remove(self: *Panes, gpa: Allocator, io: std.Io, loop: *const Loop, i: usize) void {
+/// Removes pane `i` and frees it. Its terminal is Daemon's to hang up.
+pub fn remove(self: *Panes, gpa: Allocator, i: usize) void {
     var p = self.list.orderedRemove(i);
-    p.unregisterFrom(loop);
-    p.deinit(gpa, io);
+    p.deinit(gpa);
 }
 
 pub fn indexOf(self: *const Panes, id: u32) ?usize {
@@ -82,12 +74,10 @@ pub fn byLayerKey(self: *const Panes, key: i64) ?*Pane {
 const testing = std.testing;
 
 test "ids are never reused" {
-    var loop: Loop = try .init();
-    defer loop.deinit();
     var panes: Panes = .{};
-    defer panes.deinit(testing.allocator, testing.io);
+    defer panes.deinit(testing.allocator);
     const a = (try panes.addForWindow(testing.allocator, 1000)).id;
-    panes.remove(testing.allocator, testing.io, &loop, panes.indexOf(a).?);
+    panes.remove(testing.allocator, panes.indexOf(a).?);
     const b = (try panes.addForWindow(testing.allocator, 1001)).id;
     try testing.expect(b != a);
     try testing.expectEqual(null, panes.byId(a));
@@ -95,7 +85,7 @@ test "ids are never reused" {
 
 test "finds a pane by id, window or block" {
     var panes: Panes = .{};
-    defer panes.deinit(testing.allocator, testing.io);
+    defer panes.deinit(testing.allocator);
     const block = try Pane.rexBlock("block:01a1891d-7ec1-77ef-b35e-a77e39f0e0e1");
     const p = try panes.addForWindow(testing.allocator, 1000);
     p.rex_block = block;

@@ -136,7 +136,7 @@ const TestPane = struct {
 /// from 0. Free them with `Panes.deinit`.
 fn testPanes(specs: []const TestPane) !Panes {
     var panes: Panes = .{};
-    errdefer panes.deinit(testing.allocator, testing.io);
+    errdefer panes.deinit(testing.allocator);
     for (specs, 0..) |spec, i| _ = try panes.add(testing.allocator, .{
         .id = @intCast(i),
         .neovim_window_handle = if (spec.win != 0) spec.win else null,
@@ -245,7 +245,7 @@ test reconcile {
         errdefer std.debug.print("case: {s}\n", .{c.name});
         const gpa = testing.allocator;
         var panes = try testPanes(c.panes);
-        defer panes.deinit(gpa, testing.io);
+        defer panes.deinit(gpa);
         var grids = try testGrids(c.wins);
         defer grids.deinit(gpa);
         var changes: WindowChanges = .{};
@@ -269,7 +269,7 @@ test reconcile {
 test "reconcile: an ordinary window is asked to become external once" {
     const gpa = testing.allocator;
     var panes = try testPanes(&.{.{ .win = 1000 }});
-    defer panes.deinit(gpa, testing.io);
+    defer panes.deinit(gpa);
     var grids = try testGrids(&.{ ext(1000), .{ .win = 1002, .kind = .ordinary } });
     defer grids.deinit(gpa);
     var changes: WindowChanges = .{};
@@ -305,7 +305,7 @@ test focus {
         var specs: [8]TestPane = undefined;
         for (c.focused, 0..) |f, i| specs[i] = .{ .win = 1000 + @as(i64, @intCast(i)), .focused = f };
         var panes = try testPanes(specs[0..c.focused.len]);
-        defer panes.deinit(testing.allocator, testing.io);
+        defer panes.deinit(testing.allocator);
         try testing.expectEqual(c.want, focus(&panes, c.told, c.waited));
     }
 }

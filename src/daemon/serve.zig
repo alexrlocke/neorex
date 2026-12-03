@@ -75,9 +75,9 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, base: []const u8, nvim_args: []co
         std.debug.print("neorex daemon: REX_BLOCK isn't a block id: {s}\n", .{b});
         break :blk null;
     } else null;
-    var launch = Pane.startup(rex_block, try takePane(gpa, io, &server));
+    const launch_surface = try takePane(gpa, io, &server);
     var launch_owned = true;
-    defer if (launch_owned) launch.deinit(gpa, io);
+    defer if (launch_owned) launch_surface.destroy(gpa, io, true);
 
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(gpa);
@@ -118,7 +118,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, base: []const u8, nvim_args: []co
     // first: terminals restored and panes hung up before anything else ends
     defer d.deinit();
     launch_owned = false;
-    try d.start(launch);
+    try d.start(rex_block, launch_surface);
 
     const stop_reason = try d.run(&server);
     std.debug.print("neorex daemon: {t}\n", .{stop_reason});
