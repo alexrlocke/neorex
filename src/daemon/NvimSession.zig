@@ -64,9 +64,7 @@ pub fn fitUiTo(self: *NvimSession, p: *const Pane) !void {
 /// The Rex window's size in cells, judged from pane `p`'s share of it;
 /// without that, the pane's own size.
 fn editorSize(p: *const Pane) ?[2]u32 {
-    const s = p.terminal_surface orelse return null;
-    const cols = s.view.cols;
-    const rows = s.view.rows;
+    const cols, const rows = p.terminal_size orelse return null;
     const r = p.rect orelse return .{ cols, rows };
     if (r[2] <= 0 or r[3] <= 0) return .{ cols, rows };
     return .{

@@ -14,8 +14,16 @@ id: u32,
 rex_block: ?RexBlock = null,
 /// Null while a replacement window opens.
 neovim_window_handle: ?NeovimWindowHandle = null,
-/// Owned.
+/// The pane's terminal, which the pane owns. Only Daemon uses it, to read
+/// from and write to the terminal. Everything else reads `terminal_size`
+/// and `terminal_focused`, which Daemon keeps up to date.
 terminal_surface: ?*Surface = null,
+/// The terminal's size in cells, as columns and rows. Null until the
+/// pane's helper connects.
+terminal_size: ?[2]u32 = null,
+/// Whether the terminal has focus, from its latest focus report. Null
+/// until it sends one.
+terminal_focused: ?bool = null,
 closing: ?Close = null,
 /// Set for a Rex floating pane showing a group of floats, not a window.
 layer: ?Layer = null,
@@ -87,25 +95,50 @@ pub fn fromGroup(id: u32, group: FloatGroups.Group) Pane {
 
 /// e.g. Cmd+D. Not used yet.
 pub fn fromRexPane(id: u32, block: RexBlock, surface: *Surface) Pane {
-    return .{ .id = id, .rex_block = block, .terminal_surface = surface };
+    var p: Pane = .{ .id = id, .rex_block = block };
+    p.connect(surface);
+    return p;
 }
 
 /// The pane `neorex` was run in. `block` is null without REX_BLOCK.
 pub fn startup(block: ?RexBlock, surface: *Surface) Pane {
-    return .{ .id = 0, .rex_block = block, .terminal_surface = surface };
+    var p: Pane = .{ .id = 0, .rex_block = block };
+    p.connect(surface);
+    return p;
+}
+
+/// Gives the pane its terminal, once the pane's helper connects. The pane
+/// owns `surface` from then on, and frees it in `deinit`.
+pub fn connect(self: *Pane, surface: *Surface) void {
+    self.terminal_surface = surface;
+    self.terminal_size = .{ surface.view.cols, surface.view.rows };
+}
+
+/// Whether the pane's helper has connected, so the pane has a terminal.
+pub fn connected(self: Pane) bool {
+    return self.terminal_size != null;
+}
+
+/// The size of the Neovim window that fills the pane, as columns and rows.
+/// It is the terminal's size less `cmd_rows`, the rows Neovim keeps for its
+/// command line ('cmdheight'), and is never smaller than one cell. Before
+/// the terminal connects, it is 1x1, the smallest window Neovim allows.
+pub fn windowSize(self: Pane, cmd_rows: u32) [2]u32 {
+    const size = self.terminal_size orelse return .{ 1, 1 };
+    return .{ @max(size[0], 1), @max(size[1] -| cmd_rows, 1) };
 }
 
 /// Needs no Rex block: drawing only uses the terminal.
 pub fn drawable(self: Pane) bool {
     return self.neovim_window_handle != null and
-        self.terminal_surface != null and
+        self.connected() and
         self.closing == null;
 }
 
 /// A floating pane ready to draw its floats.
 pub fn layerShown(self: Pane) bool {
     const l = self.layer orelse return false;
-    return self.terminal_surface != null and self.closing == null and l.fit == null and !self.awaiting_layout;
+    return self.connected() and self.closing == null and l.fit == null and !self.awaiting_layout;
 }
 
 /// A floating pane shown or on its way: its floats stay out of other panes.
@@ -113,12 +146,12 @@ pub fn layerHides(self: Pane) bool {
     return self.layer != null and self.closing == null;
 }
 
-pub const Part = enum { rex_block, terminal_surface, neovim_window };
+pub const Part = enum { rex_block, terminal, neovim_window };
 
 pub fn missing(self: Pane) std.EnumSet(Part) {
     return .init(.{
         .rex_block = self.rex_block == null,
-        .terminal_surface = self.terminal_surface == null,
+        .terminal = !self.connected(),
         .neovim_window = self.neovim_window_handle == null,
     });
 }
@@ -170,15 +203,15 @@ const testing = std.testing;
 const test_id = "block:01a17fb6-c5b4-7d9c-8e1e-9fd2a65e8a50";
 const test_block: RexBlock = test_id[0..42].*;
 
-// Panes below point at a Surface that's never touched, so never deinit them.
-
 test "each constructor starts with the parts it was given" {
-    var surface: Surface = undefined;
+    // The constructors only read the surface's size. These panes are never
+    // freed, so the rest of it can stay undefined.
+    var surface: Surface = .{ .helper_socket = undefined, .terminal = undefined, .view = .init(80, 24) };
 
     const from_window = fromNeovimWindow(3, 1000);
     try testing.expectEqual(@as(u32, 3), from_window.id);
     try testing.expectEqual(@as(i64, 1000), from_window.neovim_window_handle.?);
-    try testing.expect(from_window.missing().eql(.initMany(&.{ .rex_block, .terminal_surface })));
+    try testing.expect(from_window.missing().eql(.initMany(&.{ .rex_block, .terminal })));
 
     const from_rex = fromRexPane(4, test_block, &surface);
     try testing.expectEqual(@as(u32, 4), from_rex.id);
@@ -186,6 +219,7 @@ test "each constructor starts with the parts it was given" {
 
     const at_startup = startup(test_block, &surface);
     try testing.expectEqual(@as(u32, 0), at_startup.id);
+    try testing.expectEqual([2]u32{ 80, 24 }, at_startup.terminal_size.?);
     try testing.expect(at_startup.missing().eql(.initOne(.neovim_window)));
 
     const without_block = startup(null, &surface);
@@ -193,36 +227,46 @@ test "each constructor starts with the parts it was given" {
 }
 
 test "missing and drawable, for every mix of parts" {
-    var surface: Surface = undefined;
     for (0..8) |bits| {
         const has_block = (bits & 1) != 0;
-        const has_surface = (bits & 2) != 0;
+        const has_terminal = (bits & 2) != 0;
         const has_window = (bits & 4) != 0;
         const pane: Pane = .{
             .id = 1,
             .rex_block = if (has_block) test_block else null,
-            .terminal_surface = if (has_surface) &surface else null,
+            .terminal_size = if (has_terminal) .{ 80, 24 } else null,
             .neovim_window_handle = if (has_window) 1000 else null,
         };
 
         var want: std.EnumSet(Part) = .empty;
         if (!has_block) want.insert(.rex_block);
-        if (!has_surface) want.insert(.terminal_surface);
+        if (!has_terminal) want.insert(.terminal);
         if (!has_window) want.insert(.neovim_window);
         try testing.expect(pane.missing().eql(want));
 
         // the block doesn't matter
-        try testing.expectEqual(has_surface and has_window, pane.drawable());
+        try testing.expectEqual(has_terminal and has_window, pane.drawable());
     }
 }
 
+test "a pane's window is its terminal less the command line, and never empty" {
+    var p: Pane = .{ .id = 1, .terminal_size = .{ 80, 24 } };
+    try testing.expectEqual([2]u32{ 80, 23 }, p.windowSize(1));
+    // 'cmdheight' 0: the window fills the pane
+    try testing.expectEqual([2]u32{ 80, 24 }, p.windowSize(0));
+    p.terminal_size = .{ 0, 0 };
+    try testing.expectEqual([2]u32{ 1, 1 }, p.windowSize(1));
+    // no terminal yet
+    p.terminal_size = null;
+    try testing.expectEqual([2]u32{ 1, 1 }, p.windowSize(1));
+}
+
 test "a closing pane isn't drawable, whatever the reason" {
-    var surface: Surface = undefined;
     for (std.enums.values(Close)) |reason| {
         const pane: Pane = .{
             .id = 1,
             .rex_block = test_block,
-            .terminal_surface = &surface,
+            .terminal_size = .{ 80, 24 },
             .neovim_window_handle = 1000,
             .closing = reason,
         };

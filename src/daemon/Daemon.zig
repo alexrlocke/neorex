@@ -94,8 +94,8 @@ pub fn start(self: *Daemon, launch_pane: Pane) !void {
     const pane = try self.panes.add(self.gpa, launch_pane);
 
     try pane.registerWith(self.loop);
-    const view = pane.terminal_surface.?.view;
-    try self.nvim_session.attachUi(view.cols, view.rows);
+    const cols, const rows = pane.terminal_size.?;
+    try self.nvim_session.attachUi(cols, rows);
     try self.rex_session.attach();
 }
 
@@ -177,14 +177,13 @@ fn accept(self: *Daemon, server: *net.Server) !void {
         std.debug.print("neorex daemon: a helper for a pane that's gone\n", .{});
         return hello.close(self.io);
     };
-    pane.terminal_surface = Surface.create(self.gpa, hello.stream, hello.tty) catch |err| {
+    pane.connect(Surface.create(self.gpa, hello.stream, hello.tty) catch |err| {
         hello.close(self.io);
         return err;
-    };
+    });
     try pane.registerWith(self.loop);
     if (pane.awaiting_layout) {
-        const v = pane.terminal_surface.?.view;
-        if (v.cols != sizing.rex_default_size[0] or v.rows != sizing.rex_default_size[1]) {
+        if (!std.mem.eql(u32, &pane.terminal_size.?, &sizing.rex_default_size)) {
             pane.awaiting_layout = false;
         } else try self.addTimer(.layout_timer, layout_wait_ms);
     }
@@ -198,7 +197,7 @@ fn accept(self: *Daemon, server: *net.Server) !void {
 /// to: its terminal's size is the real one.
 fn layoutWaitOver(self: *Daemon) !void {
     var any = false;
-    for (self.panes.list.items) |*p| if (p.awaiting_layout and p.terminal_surface != null) {
+    for (self.panes.list.items) |*p| if (p.awaiting_layout and p.connected()) {
         p.awaiting_layout = false;
         any = true;
         if (p.layer != null) try self.refit(p) else try self.sizeWindow(p);
@@ -238,6 +237,7 @@ fn handleResize(self: *Daemon, pane: *Pane) !void {
     const window_size = surface.terminal.size() catch return self.paneGone(pane);
     pane.awaiting_layout = false;
     surface.view.resize(window_size.col, window_size.row);
+    pane.terminal_size = .{ window_size.col, window_size.row };
     try self.sizeWindow(pane);
     // whatever Rex gave, asked for or not: the floats fit it
     if (pane.layer != null) try self.refit(pane);
@@ -260,6 +260,9 @@ fn onInput(self: *Daemon, pane: *Pane) !void {
 
     // a floating pane's default grid is set as it draws
     if (pane.layer == null) surface.forwarder.grid = self.gridOfPane(pane) orelse 0;
+    // The input may hold a focus report. Keep it on the pane for `sendFocus`
+    // to pass on to Neovim, even if feeding the rest fails.
+    defer pane.terminal_focused = surface.forwarder.focused;
     _ = try surface.forwarder.feed(self.nvim_session.client, bytes);
 }
 
@@ -391,7 +394,7 @@ fn onNvim(self: *Daemon) !void {
             if (r.err) |e| {
                 std.debug.print("neovim error: {s}\n", .{e});
             } else if (r.id == self.nvim_session.channel_req) {
-                const size = sizing.windowSize(self.panes.byId(startup_pane_id).?, self.nvim_session.cmd_rows);
+                const size = self.panes.byId(startup_pane_id).?.windowSize(self.nvim_session.cmd_rows);
                 self.nvim_session.setup_req = try nvim.windows.setup(self.nvim_session.client, try nvim.windows.parseChannel(&result), size[0], size[1]);
                 try self.nvim_session.client.flush();
             } else if (r.id == self.nvim_session.setup_req) {
@@ -411,8 +414,8 @@ fn onNvim(self: *Daemon) !void {
 fn sendToTerminal(self: *Daemon, bytes: []const u8) !void {
     if (bytes.len == 0) return;
     const p = blk: {
-        if (self.focusedPane()) |f| if (f.terminal_surface != null) break :blk f;
-        for (self.panes.list.items) |*q| if (q.terminal_surface != null) break :blk q;
+        if (self.focusedPane()) |f| if (f.connected()) break :blk f;
+        for (self.panes.list.items) |*q| if (q.connected()) break :blk q;
         return;
     };
     const s = p.terminal_surface.?;
@@ -551,7 +554,7 @@ fn reconcile(self: *Daemon) !void {
     }
     if (todo.stop) return self.stop(.pane_gone);
     for (todo.adopt.items) |win| {
-        const size = if (self.panes.byWin(win)) |p| sizing.windowSize(p, self.nvim_session.cmd_rows) else self.newWindowSize(win);
+        const size = if (self.panes.byWin(win)) |p| p.windowSize(self.nvim_session.cmd_rows) else self.newWindowSize(win);
         try nvim.windows.adopt(self.nvim_session.client, win, size[0], size[1]);
     }
     for (todo.new_pane.items) |win| try self.newPane(win);
@@ -773,8 +776,8 @@ fn onFloatsMoved(self: *Daemon, p: *Pane) !void {
 /// app sizes that terminal (none owns it), so we ask Rex, and the floats fit
 /// once it says its size (`handleResize`), or once the wait is over.
 fn sizeLayer(self: *Daemon, p: *Pane, size: [2]u32) !void {
-    const s = p.terminal_surface orelse return;
-    if (s.view.cols == size[0] and s.view.rows == size[1]) return self.refit(p);
+    const current = p.terminal_size orelse return;
+    if (std.mem.eql(u32, &current, &size)) return self.refit(p);
     try self.rex_session.resizeTerminal(&p.rex_block.?, size[0], size[1]);
     p.awaiting_layout = true;
     try self.addTimer(.layout_timer, layout_wait_ms);
@@ -860,13 +863,13 @@ fn sameBounds(self: *const Daemon, a: [4]f64, b: [4]f64) bool {
 /// Returns the request's id, if it sent one.
 fn followLayer(self: *Daemon, p: *Pane) !?u32 {
     const l = if (p.layer) |*l| l else return null;
-    const s = p.terminal_surface orelse return null;
+    const cols, const rows = p.terminal_size orelse return null;
     const grid1 = self.grids.get(1) orelse return null;
     if (grid1.width == 0 or grid1.height == 0) return null;
     // somewhere on the screen, or Neovim moves the floats back onto it and
     // they never get there
-    const w = @min(s.view.cols, grid1.width);
-    const h = @min(s.view.rows, grid1.height);
+    const w = @min(cols, grid1.width);
+    const h = @min(rows, grid1.height);
     const at_row: i32 = @as(i32, @intFromFloat(@round(l.bounds[1] * @as(f64, @floatFromInt(grid1.height))))) + @divFloor(layer_frame[1], 2);
     const at_col: i32 = @as(i32, @intFromFloat(@round(l.bounds[0] * @as(f64, @floatFromInt(grid1.width))))) + @divFloor(layer_frame[0], 2);
     const row = std.math.clamp(at_row, 0, @as(i32, @intCast(grid1.height - h)));
@@ -924,6 +927,9 @@ fn draw(self: *Daemon) !void {
         // backwards, so removing this pane leaves the ones still to draw in place
         const p = &self.panes.list.items[i];
         const s = p.terminal_surface orelse continue;
+        // Decisions use `terminal_size`, and drawing uses the view's size,
+        // so the two must always match.
+        std.debug.assert(std.mem.eql(u32, &p.terminal_size.?, &.{ s.view.cols, s.view.rows }));
         // a floating pane waiting on its refit shows nothing yet; what
         // changes meanwhile is marked drawn below, so it draws whole once shown
         if (p.layer != null and !p.layerShown()) {
@@ -976,11 +982,10 @@ fn paneOrigin(self: *const Daemon, p: *const Pane) [2]i32 {
 
 /// Asks Neovim for the window to fit the pane, unless it already was.
 fn sizeWindow(self: *Daemon, p: *Pane) !void {
-    const s = p.terminal_surface orelse return;
-    if (p.awaiting_layout) return;
+    if (!p.connected() or p.awaiting_layout) return;
     const win = p.neovim_window_handle orelse return;
     const grid = self.grids.gridOf(win) orelse return;
-    const size = s.windowSize(self.nvim_session.cmd_rows);
+    const size = p.windowSize(self.nvim_session.cmd_rows);
     const last = p.last_asked_win_size;
     if (last.grid == grid and last.cols == size[0] and last.rows == size[1]) return;
     p.last_asked_win_size = .{ .grid = grid, .cols = size[0], .rows = size[1] };
