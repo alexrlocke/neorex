@@ -77,7 +77,7 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(&run_cmd.step);
 
     // `test:unit` (the app and each module), `test:integration` (against a
-    // real Neovim), `test:fmt`, and `test` for all three. `-Dtest-filter`
+    // real Neovim), `test:fmt`, and `test` for all of them. `-Dtest-filter`
     // picks tests by name:
     //   zig build test:unit -Dtest-filter="parse response"
     // and then `test` runs only the unit tests.
@@ -85,7 +85,8 @@ pub fn build(b: *std.Build) void {
     // tests that need nvim skip without it, or fail with -Dnvim-required (CI);
     // src/testing/nvim.zig reads it
     const test_options = b.addOptions();
-    test_options.addOption(bool, "nvim_required", b.option(bool, "nvim-required", "Fail, not skip, the tests that need nvim when it isn't installed") orelse false);
+    const nvim_required = b.option(bool, "nvim-required", "Fail, not skip, the tests that need nvim when it isn't installed") orelse false;
+    test_options.addOption(bool, "nvim_required", nvim_required);
     const steps = .{
         .@"test" = b.step("test", "Run all tests"),
         .test_unit = b.step("test:unit", "Run unit tests"),
@@ -116,8 +117,18 @@ pub fn build(b: *std.Build) void {
         b.step(b.fmt("test:{s}", .{unit[0]}), b.fmt("Run {s}'s unit tests", .{unit[0]})).dependOn(&run.step);
     }
 
-    // integration tests: neorex's pieces against a real Neovim; each skips
-    // when nvim isn't installed
+    // integration tests: neorex's pieces, and the binary in a fake Rex server,
+    // against a real Neovim. Each skips when nvim isn't installed. They run
+    // the binary from an install of its own, since it finds its runtime
+    // beside it (src/nvim/runtime.zig)
+    const integration_install = b.addWriteFiles();
+    const integration_exe = integration_install.addCopyFile(exe.getEmittedBin(), "bin/neorex");
+    _ = integration_install.addCopyDirectory(b.path("runtime"), "share/neorex/runtime", .{});
+    // test_options plus the binary's path, kept apart so the golden tests
+    // don't wait for the binary
+    const integration_options = b.addOptions();
+    integration_options.addOption(bool, "nvim_required", nvim_required);
+    integration_options.addOptionPath("neorex_exe", integration_exe);
     const integration_mod = b.createModule(.{
         .root_source_file = b.path("src/integration_tests.zig"),
         .target = target,
@@ -127,7 +138,9 @@ pub fn build(b: *std.Build) void {
     integration_mod.addImport("msgpack", msgpack_mod);
     integration_mod.addImport("screen", screen_mod);
     integration_mod.addImport("nvim", nvim_mod);
-    integration_mod.addOptions("test_options", test_options);
+    integration_mod.addImport("rex", rex_mod);
+    integration_mod.addImport("term", term_mod);
+    integration_mod.addOptions("test_options", integration_options);
     const integration_tests = b.addTest(.{
         .name = "test-integration",
         .root_module = integration_mod,
