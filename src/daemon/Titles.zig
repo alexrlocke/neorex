@@ -4,8 +4,11 @@
 //! not the label. The tab takes the current window's file, unless the user
 //! named it. What outlives us is put back when we exit.
 //!
-//! Titles never writes to a terminal itself. It says which title each
-//! terminal should show (`pendingTitle`), and Daemon writes it.
+//! Titles never writes to Rex or to a terminal itself. It says which label
+//! each block should have (`pendingLabel`), which label the tab should have
+//! (`pendingWindowLabel`), which title each terminal should show
+//! (`pendingTitle`), and what to put back on exit (`toRestore`). Daemon
+//! sends them.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -57,9 +60,12 @@ pub fn forget(self: *Titles, gpa: Allocator, win: i64) void {
     if (self.names.fetchSwapRemove(win)) |old| gpa.free(old.value);
 }
 
-/// Reads a view's window `w`, the one holding our panes: its label, and
-/// the launching pane's.
-pub fn readWindow(self: *Titles, gpa: Allocator, panes: *const Panes, rex_session: *const rex.Session, w: std.json.Value) void {
+/// Reads the window that holds our panes, `w`, from a Rex view: the
+/// window's label, and the launching pane's label. Set `label_landing` if
+/// the view may still show the window's label from before our last change
+/// to it, as `rex.Session.windowLabelLanding` reports. The window's label
+/// is then skipped, so our own old label isn't taken for one the user gave.
+pub fn readWindow(self: *Titles, gpa: Allocator, panes: *const Panes, w: std.json.Value, label_landing: bool) void {
     const id = rex.Client.getStr(w, "window_id") orelse return;
     if (id.len != 43) return;
     if (self.window) |*known| if (!std.mem.eql(u8, known, id)) {
@@ -69,15 +75,15 @@ pub fn readWindow(self: *Titles, gpa: Allocator, panes: *const Panes, rex_sessio
         self.window_label = null;
     };
     self.window = id[0..43].*;
-    self.readWindowLabel(rex_session, rex.Client.getStr(w, "label") orelse "");
+    if (!label_landing) self.readWindowLabel(rex.Client.getStr(w, "label") orelse "");
     if (rex.Client.get(w, "layers")) |layers| if (layers == .array) for (layers.array.items) |layer| {
         self.readLaunchLabel(gpa, panes, layer);
     };
 }
 
 /// A label we didn't give the window means the user named it.
-fn readWindowLabel(self: *Titles, rex_session: *const rex.Session, label: []const u8) void {
-    if (self.window_named or rex_session.windowLabelLanding()) return;
+fn readWindowLabel(self: *Titles, label: []const u8) void {
+    if (self.window_named) return;
     const w = if (self.window) |*w| w else return;
     if (defaultWindowLabel(w, label)) return;
     if (self.window_label) |l| if (std.mem.eql(u8, l, label)) return;
@@ -100,42 +106,56 @@ fn readLaunchLabel(self: *Titles, gpa: Allocator, panes: *const Panes, layer: st
     }
 }
 
-/// Names every pane after its window's file, and the tab after the
-/// current window's, where they changed. Rex labels are sent here. Terminal
-/// titles are left for the caller to write, as `pendingTitle` gives them.
-pub fn sync(self: *Titles, gpa: Allocator, panes: *Panes, rex_session: *rex.Session, current_win: i64) !void {
-    for (panes.list.items) |*p| try self.syncPane(gpa, p, rex_session);
-    try self.syncWindow(gpa, rex_session, current_win);
-}
-
-fn syncPane(self: *Titles, gpa: Allocator, p: *Pane, rex_session: *rex.Session) !void {
-    if (p.layer != null or p.closing != null) return;
-    const win = p.neovim_window_handle orelse return;
-    const name = self.names.get(win) orelse return;
-    if (p.label == null or !std.mem.eql(u8, p.label.?, name)) {
+/// Names each pane after the file its window shows. When a pane's name
+/// changes, its label and title are marked as not sent, so `pendingLabel`
+/// and `pendingTitle` give the new name.
+pub fn sync(self: *const Titles, gpa: Allocator, panes: *Panes) !void {
+    for (panes.list.items) |*p| {
+        if (p.layer != null or p.closing != null) continue;
+        const win = p.neovim_window_handle orelse continue;
+        const name = self.names.get(win) orelse continue;
+        if (p.label) |l| if (std.mem.eql(u8, l, name)) continue;
         const label = try gpa.dupe(u8, name);
         if (p.label) |l| gpa.free(l);
         p.label = label;
         p.labeled = false;
         p.titled = false;
     }
-    const label = p.label.?;
-    // the launching pane's own label first, to put back
-    if (!p.labeled and (p.id != startup_pane_id or self.launch_label_read)) if (p.rex_block) |*b| {
-        try rex_session.setBlockLabel(b, label);
-        p.labeled = true;
-    };
 }
 
-fn syncWindow(self: *Titles, gpa: Allocator, rex_session: *rex.Session, current_win: i64) !void {
-    // not before a view has shown its label, so a user's name is never replaced
-    if (self.window_named or self.window == null or rex_session.conn == .closed) return;
-    const name = self.names.get(current_win) orelse return;
-    if (self.window_label) |l| if (std.mem.eql(u8, l, name)) return;
-    const label = try gpa.dupe(u8, name);
+/// The label that pane `p`'s block should have but doesn't yet, or null if
+/// there's none to send. `sync` picks it from the pane's window. The caller
+/// sends it to the pane's block, then sets `p.labeled`.
+///
+/// Floating panes, closing panes and panes with no block yet get no label.
+/// Neither does the launching pane until a view has shown its own label,
+/// so there's always a label to put back when we exit.
+pub fn pendingLabel(self: *const Titles, p: *const Pane) ?[]const u8 {
+    if (p.labeled or p.layer != null or p.closing != null or p.rex_block == null) return null;
+    if (p.id == startup_pane_id and !self.launch_label_read) return null;
+    return p.label;
+}
+
+/// The label the tab should have but doesn't yet, or null if there's none
+/// to send. The tab is named after the file in `current_win`, Neovim's
+/// current window. The caller sends the label, then calls
+/// `markWindowLabeled`.
+///
+/// A tab the user named keeps its name. No label is sent before a view has
+/// shown the tab's label, so we always know whether the user named it.
+pub fn pendingWindowLabel(self: *const Titles, current_win: i64) ?[]const u8 {
+    if (self.window_named or self.window == null) return null;
+    const name = self.names.get(current_win) orelse return null;
+    if (self.window_label) |l| if (std.mem.eql(u8, l, name)) return null;
+    return name;
+}
+
+/// Records that the tab was given `label`, the label `pendingWindowLabel`
+/// returned.
+pub fn markWindowLabeled(self: *Titles, gpa: Allocator, label: []const u8) !void {
+    const owned = try gpa.dupe(u8, label);
     if (self.window_label) |l| gpa.free(l);
-    self.window_label = label;
-    try rex_session.setWindowLabel(label);
+    self.window_label = owned;
 }
 
 /// The title that pane `p`'s terminal should show but doesn't yet, or null
@@ -147,17 +167,34 @@ pub fn pendingTitle(p: *const Pane) ?[]const u8 {
     return p.label;
 }
 
-/// Puts back what outlives us: the tab's default name, and the label of
-/// the pane `neorex` was run in. Returns true if that pane's terminal
-/// still shows the title we gave it. The caller should then clear it with
-/// `writeTitle(w, "")` before putting the terminal back. The shell sets
-/// its own title again at its next prompt.
-pub fn restore(self: *Titles, panes: *Panes, rex_session: *rex.Session) bool {
-    if (self.window_label != null and !self.window_named) rex_session.setWindowLabel("") catch {};
-    const p = panes.byId(startup_pane_id) orelse return false;
-    if (p.closing == .rex_pane_closed) return false;
-    if (p.labeled) if (p.rex_block) |*b| rex_session.setBlockLabel(b, self.launch_label orelse "") catch {};
-    return p.titled;
+/// What to put back when we exit, as `toRestore` returns it. The tab and
+/// the launching pane stay open after we exit. The caller puts things back
+/// in the order of these fields.
+pub const Restore = struct {
+    /// Give the tab back its default name, by setting an empty label.
+    reset_window_label: bool = false,
+    /// The block of the pane `neorex` was run in, and the label it had
+    /// before we changed it. An empty label gives back Rex's default.
+    launch_label: ?struct { block: []const u8, label: []const u8 } = null,
+    /// The launching pane's terminal still shows the title we gave it.
+    /// Clear it with `writeTitle(w, "")` before putting the terminal back.
+    /// The shell sets its own title again at its next prompt.
+    clear_title: bool = false,
+};
+
+/// What to put back when we exit: the tab's default name, and the label
+/// and title of the pane `neorex` was run in. Nothing is put back on a
+/// pane that Rex already closed. The slices in the result point into
+/// `self` and `panes`, so use it before freeing either.
+pub fn toRestore(self: *const Titles, panes: *const Panes) Restore {
+    var r: Restore = .{ .reset_window_label = self.window_label != null and !self.window_named };
+    const p = panes.byId(startup_pane_id) orelse return r;
+    if (p.closing == .rex_pane_closed) return r;
+    if (p.labeled) if (p.rex_block) |*b| {
+        r.launch_label = .{ .block = b, .label = self.launch_label orelse "" };
+    };
+    r.clear_title = p.titled;
+    return r;
 }
 
 /// Writes the escape sequence (OSC 2) that sets a terminal's title to
@@ -188,4 +225,51 @@ test "a terminal title is OSC 2" {
     var w: std.Io.Writer = .fixed(&buf);
     try writeTitle(&w, "main.zig");
     try testing.expectEqualStrings("\x1b]2;main.zig\x1b\\", w.buffered());
+}
+
+test "the launching pane is relabeled only once a view has shown its label" {
+    const gpa = testing.allocator;
+    var titles: Titles = .{};
+    defer titles.deinit(gpa);
+    var panes: Panes = .{};
+    defer panes.deinit(gpa);
+    const p = try panes.add(gpa, .startup(try Pane.rexBlock("block:01a17fb6-c5b4-7d9c-8e1e-9fd2a65e8a50")));
+    p.neovim_window_handle = 1000;
+    try titles.set(gpa, .{ .win = 1000, .name = "main.zig" });
+    try titles.sync(gpa, &panes);
+    try testing.expectEqual(null, titles.pendingLabel(p));
+
+    const view = try std.json.parseFromSlice(std.json.Value, gpa,
+        \\{"window_id": "window:01a1a062-8349-7616-b660-c2da991999f6", "layers": [
+        \\  {"blocks": [{"block_id": "block:01a17fb6-c5b4-7d9c-8e1e-9fd2a65e8a50", "label": "server"}]}
+        \\]}
+    , .{});
+    defer view.deinit();
+    titles.readWindow(gpa, &panes, view.value, false);
+    try testing.expectEqualStrings("main.zig", titles.pendingLabel(p).?);
+}
+
+test "a view still showing our last tab label, while the next one lands, isn't the user naming it" {
+    const gpa = testing.allocator;
+    var titles: Titles = .{};
+    defer titles.deinit(gpa);
+    var panes: Panes = .{};
+    defer panes.deinit(gpa);
+    const first = try std.json.parseFromSlice(std.json.Value, gpa,
+        \\{"window_id": "window:01a1a062-8349-7616-b660-c2da991999f6", "label": "Window 991999f6"}
+    , .{});
+    defer first.deinit();
+    titles.readWindow(gpa, &panes, first.value, false);
+    try titles.markWindowLabeled(gpa, "a.zig");
+    try titles.markWindowLabeled(gpa, "b.zig");
+
+    const old = try std.json.parseFromSlice(std.json.Value, gpa,
+        \\{"window_id": "window:01a1a062-8349-7616-b660-c2da991999f6", "label": "a.zig"}
+    , .{});
+    defer old.deinit();
+    titles.readWindow(gpa, &panes, old.value, true);
+    try testing.expect(!titles.window_named);
+    // Once ours has landed, a label we didn't give means the user named it.
+    titles.readWindow(gpa, &panes, old.value, false);
+    try testing.expect(titles.window_named);
 }

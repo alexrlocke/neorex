@@ -12,7 +12,7 @@ const Allocator = std.mem.Allocator;
 const Loop = @import("loop.zig").Loop;
 const Pane = @import("Pane.zig");
 const Panes = @import("Panes.zig");
-const NvimSession = @import("NvimSession.zig");
+const Editor = @import("Editor.zig");
 const WindowChanges = @import("WindowChanges.zig");
 const Titles = @import("Titles.zig");
 const Surface = @import("Surface.zig");
@@ -41,7 +41,10 @@ panes: Panes = .{},
 /// `removePane` or `deinit` hangs it up.
 surfaces: std.AutoHashMapUnmanaged(u32, *Surface) = .empty,
 rex_session: rex.Session,
-nvim_session: NvimSession,
+/// The connection to Neovim. Only Daemon writes to it.
+nvim_client: *nvim.Nvim,
+/// What we know about Neovim, such as its current window and the UI's size.
+editor: Editor = .{},
 changes: WindowChanges = .{},
 titles: Titles = .{},
 /// Rex's tiled layout of the window holding our panes, as its last view had it.
@@ -100,9 +103,14 @@ const layout_wait_ms = 1000;
 const layer_frame = [2]i32{ 3, 2 };
 
 pub fn deinit(self: *Daemon) void {
-    // The launching pane stays open after we exit, so clear the title we
-    // gave its terminal before the terminal is put back below.
-    if (self.titles.restore(&self.panes, &self.rex_session)) if (self.surfaces.get(startup_pane_id)) |s| Titles.writeTitle(&s.terminal.writer, "") catch {};
+    // The tab and the launching pane stay open after we exit. Give the tab
+    // back its default name and the pane its old label, and clear the title
+    // we gave the pane's terminal before the terminal is put back below.
+    // Errors are ignored: we're exiting either way.
+    const restore = self.titles.toRestore(&self.panes);
+    if (restore.reset_window_label) self.rex_session.setWindowLabel("") catch {};
+    if (restore.launch_label) |l| self.rex_session.setBlockLabel(l.block, l.label) catch {};
+    if (restore.clear_title) if (self.surfaces.get(startup_pane_id)) |s| Titles.writeTitle(&s.terminal.writer, "") catch {};
     self.titles.deinit(self.gpa);
     // Hang up every pane still open. Unlike `removePane`, this leaves their
     // file descriptors in the loop. The loop is closed straight after, which
@@ -128,8 +136,13 @@ pub fn start(self: *Daemon, block: ?Pane.RexBlock, surface: *Surface) !void {
 
     const pane = try self.panes.add(self.gpa, .startup(block));
     try self.connectPane(pane, surface);
+    // Attach as Neovim's UI, at the launching pane's size, and ask for our
+    // channel.
     const cols, const rows = pane.terminal_size.?;
-    try self.nvim_session.attachUi(cols, rows);
+    try self.nvim_client.uiAttach(cols, rows, .{ .ext_termcolors = true, .ext_multigrid = true, .stdout_tty = true, .stdin_tty = true });
+    self.editor.size = .{ cols, rows };
+    self.editor.channel_req = try nvim.windows.askChannel(self.nvim_client);
+    try self.nvim_client.flush();
     try self.rex_session.attach();
 }
 
@@ -195,26 +208,37 @@ fn handle(self: *Daemon, e: Loop.Event) !void {
 /// moment, in case another pane gains it.
 fn afterBatch(self: *Daemon) !void {
     try self.sendFocus(false);
-    try self.titles.sync(self.gpa, &self.panes, &self.rex_session, self.nvim_session.current_win);
-    for (self.panes.list.items) |*p| if (Titles.pendingTitle(p)) |title| if (self.surfaces.get(p.id)) |s| {
-        // Errors are ignored: if the terminal is gone, the next draw finds
-        // out and closes the pane.
-        Titles.writeTitle(&s.terminal.writer, title) catch {};
-        s.terminal.flush() catch {};
-        p.titled = true;
+    try self.titles.sync(self.gpa, &self.panes);
+    for (self.panes.list.items) |*p| {
+        if (self.titles.pendingLabel(p)) |label| {
+            try self.rex_session.setBlockLabel(&p.rex_block.?, label);
+            p.labeled = true;
+        }
+        if (Titles.pendingTitle(p)) |title| if (self.surfaces.get(p.id)) |s| {
+            // Errors are ignored: if the terminal is gone, the next draw
+            // finds out and closes the pane.
+            Titles.writeTitle(&s.terminal.writer, title) catch {};
+            s.terminal.flush() catch {};
+            p.titled = true;
+        };
+    }
+    // Without Rex the label can't be sent, so it isn't marked as sent.
+    if (self.rex_session.conn != .closed) if (self.titles.pendingWindowLabel(self.editor.current_win)) |label| {
+        try self.rex_session.setWindowLabel(label);
+        try self.titles.markWindowLabeled(self.gpa, label);
     };
 }
 
 fn sendFocus(self: *Daemon, waited: bool) !void {
-    const any = switch (policy.focus(&self.panes, self.nvim_session.ui_focused, waited)) {
+    const any = switch (policy.focus(&self.panes, self.editor.ui_focused, waited)) {
         .none => return,
         .wait => return self.addTimer(.focus_timer, focus_out_delay_ms),
         .tell => |f| f,
     };
-    self.nvim_session.ui_focused = any;
-    _ = try self.nvim_session.client.request("nvim_ui_set_focus", 1);
-    try msgpack.writeBool(self.nvim_session.client.writer(), any);
-    try self.nvim_session.client.flush();
+    self.editor.ui_focused = any;
+    _ = try self.nvim_client.request("nvim_ui_set_focus", 1);
+    try msgpack.writeBool(self.nvim_client.writer(), any);
+    try self.nvim_client.flush();
 }
 
 // panes
@@ -238,7 +262,7 @@ fn accept(self: *Daemon, server: *net.Server) !void {
     }
     try self.sizeWindow(pane);
     if (pane.layer != null) try self.refit(pane);
-    try self.nvim_session.client.flush();
+    try self.nvim_client.flush();
     try self.draw();
 }
 
@@ -278,7 +302,7 @@ fn layoutWaitOver(self: *Daemon) !void {
         if (p.layer != null) try self.refit(p) else try self.sizeWindow(p);
     };
     if (!any) return;
-    try self.nvim_session.client.flush();
+    try self.nvim_client.flush();
     try self.draw();
 }
 
@@ -316,8 +340,8 @@ fn handleResize(self: *Daemon, pane: *Pane) !void {
     try self.sizeWindow(pane);
     // whatever Rex gave, asked for or not: the floats fit it
     if (pane.layer != null) try self.refit(pane);
-    if (pane == self.focusedPane()) try self.nvim_session.fitUiTo(pane);
-    try self.nvim_session.client.flush();
+    if (pane == self.focusedPane()) try self.fitUiTo(pane);
+    try self.nvim_client.flush();
     try self.draw();
 }
 
@@ -338,14 +362,14 @@ fn onInput(self: *Daemon, pane: *Pane) !void {
     // The input may hold a focus report. Keep it on the pane for `sendFocus`
     // to pass on to Neovim, even if feeding the rest fails.
     defer pane.terminal_focused = surface.forwarder.focused;
-    _ = try surface.forwarder.feed(self.nvim_session.client, bytes);
+    _ = try surface.forwarder.feed(self.nvim_client, bytes);
 }
 
 /// Typed into a pane Rex hasn't focused, as `rex send` can. Focus reports
 /// don't count: Rex sends them as it moves focus away.
 fn typedIntoUnfocusedPane(self: *const Daemon, pane: *const Pane, bytes: []const u8) bool {
     const win = pane.neovim_window_handle orelse return false;
-    return win != self.nvim_session.current_win and
+    return win != self.editor.current_win and
         !self.rex_session.hasFocused(pane.rex_block) and
         !input.onlyFocusReports(bytes);
 }
@@ -400,8 +424,8 @@ fn paneGone(self: *Daemon, p: *Pane) !void {
     if (p.layer) |l| {
         // closed in Rex: close its floats, which the plugin notices
         self.removePane(i);
-        for (l.group.topGrids()) |top| if (self.grids.winOn(top)) |w| try nvim.windows.close(self.nvim_session.client, w.win);
-        try self.nvim_session.client.flush();
+        for (l.group.topGrids()) |top| if (self.grids.winOn(top)) |w| try nvim.windows.close(self.nvim_client, w.win);
+        try self.nvim_client.flush();
         return;
     }
     if (!self.otherTiledPanes(p.id)) {
@@ -412,8 +436,8 @@ fn paneGone(self: *Daemon, p: *Pane) !void {
     self.removePane(i);
     const win = maybe_win orelse return;
     try self.changes.markClosing(self.gpa, win);
-    try nvim.windows.close(self.nvim_session.client, win);
-    try self.nvim_session.client.flush();
+    try nvim.windows.close(self.nvim_client, win);
+    try self.nvim_client.flush();
 }
 
 /// Another pane than `id` shows, or will show, an ordinary window.
@@ -427,8 +451,8 @@ fn otherTiledPanes(self: *const Daemon, id: u32) bool {
 // Neovim
 
 fn onNvim(self: *Daemon) !void {
-    if (!try self.nvim_session.client.read(self.gpa)) return self.stop(.nvim_exited);
-    while (try self.nvim_session.client.next()) |msg| switch (msg) {
+    if (!try self.nvim_client.read(self.gpa)) return self.stop(.nvim_exited);
+    while (try self.nvim_client.next()) |msg| switch (msg) {
         .notification => |n| {
             var params = n.params;
             if (std.mem.eql(u8, n.method, "redraw")) {
@@ -453,10 +477,10 @@ fn onNvim(self: *Daemon) !void {
                 .cmdheight => |rows| try self.onCmdheight(rows),
             };
         },
-        .request => |r| try self.nvim_session.client.respondError(r.id, "neorex serves no requests"),
+        .request => |r| try self.nvim_client.respondError(r.id, "neorex serves no requests"),
         .response => |r| {
             var result = r.result;
-            if (r.id == self.nvim_session.current_win_req) self.nvim_session.current_win_req = null;
+            if (r.id == self.editor.current_win_req) self.editor.current_win_req = null;
             var show_now = false;
             for (self.panes.list.items) |*p| if (p.layer) |*l| if (l.fit == r.id) {
                 // the refit redraws before it answers (`place_group`), so
@@ -468,14 +492,14 @@ fn onNvim(self: *Daemon) !void {
             if (show_now) try self.draw();
             if (r.err) |e| {
                 std.debug.print("neovim error: {s}\n", .{e});
-            } else if (r.id == self.nvim_session.channel_req) {
-                const size = self.panes.byId(startup_pane_id).?.windowSize(self.nvim_session.cmd_rows);
-                self.nvim_session.setup_req = try nvim.windows.setup(self.nvim_session.client, try nvim.windows.parseChannel(&result), size[0], size[1]);
-                try self.nvim_session.client.flush();
-            } else if (r.id == self.nvim_session.setup_req) {
+            } else if (r.id == self.editor.channel_req) {
+                const size = self.panes.byId(startup_pane_id).?.windowSize(self.editor.cmd_rows);
+                self.editor.setup_req = try nvim.windows.setup(self.nvim_client, try nvim.windows.parseChannel(&result), size[0], size[1]);
+                try self.nvim_client.flush();
+            } else if (r.id == self.editor.setup_req) {
                 const wins = try nvim.windows.parseSetup(&result);
                 if (self.panes.byId(startup_pane_id)) |launch| launch.neovim_window_handle = wins[0];
-                self.nvim_session.ready = true;
+                self.editor.ready = true;
                 try self.reconcile();
                 try self.draw();
             }
@@ -504,15 +528,15 @@ fn onOptions(self: *Daemon, params: *msgpack.Decoder) !void {
     var buf: [1024]u8 = undefined;
     var problems: std.Io.Writer = .fixed(&buf);
     const new = try nvim.Options.decode(params, &problems);
-    if (problems.end > 0) try warn(self.nvim_session.client, problems.buffered());
+    if (problems.end > 0) try warn(self.nvim_client, problems.buffered());
     var effects: [nvim.Options.max_effects]nvim.Options.Effect = undefined;
     for (nvim.Options.diff(self.options, new, &effects)) |e| switch (e) {
-        .vim_ui => |v| try setVimUi(self.nvim_session.client, @tagName(v.func), v.surface == .rex),
+        .vim_ui => |v| try setVimUi(self.nvim_client, @tagName(v.func), v.surface == .rex),
         // each comes with the feature it turns on
         .ui_option, .palette => {},
     };
     self.options = new;
-    try self.nvim_session.client.flush();
+    try self.nvim_client.flush();
 }
 
 /// Hands `vim.ui.<func>` to Rex's palette, or gives back what it replaced.
@@ -547,7 +571,7 @@ fn onResize(self: *Daemon, rz: nvim.windows.Resize) !void {
     // zoomed, the pane fills the window whatever its borders say
     if (self.rex_layout.zoomed_block != null) return;
     // the editor spans the Rex window, so its size is the window's
-    const window = self.nvim_session.editor_size;
+    const window = self.editor.size;
     for ([_]rex.LayoutTree.Direction{ .horizontal, .vertical }, [_]i32{ rz.cols, rz.rows }, 0..) |dir, delta, axis| {
         const b = self.rex_layout.border(&block, dir) orelse continue;
         const n = self.rex_layout.node(b.split);
@@ -567,27 +591,27 @@ fn onResize(self: *Daemon, rz: nvim.windows.Resize) !void {
 /// 'cmdheight' changed: give each window the rows its pane no longer keeps
 /// for the command line, or take them back.
 fn onCmdheight(self: *Daemon, rows: u32) !void {
-    if (rows == self.nvim_session.cmd_rows) return;
-    self.nvim_session.cmd_rows = rows;
+    if (rows == self.editor.cmd_rows) return;
+    self.editor.cmd_rows = rows;
     for (self.panes.list.items) |*p| try self.sizeWindow(p);
-    try self.nvim_session.client.flush();
+    try self.nvim_client.flush();
 }
 
 /// Neovim's current window changed: focus its pane in Rex.
 fn onCurrent(self: *Daemon, win: i64) !void {
     // sent before our own change ran; the report after it is coming
-    if (self.nvim_session.current_win_req != null) return;
-    self.nvim_session.current_float = 0;
-    self.nvim_session.current_win = win;
+    if (self.editor.current_win_req != null) return;
+    self.editor.current_float = 0;
+    self.editor.current_win = win;
     const p = self.panes.byWin(win) orelse return;
-    try self.nvim_session.fitUiTo(p);
+    try self.fitUiTo(p);
     try self.draw();
     try self.rex_session.focus(p.rex_block);
 }
 
 /// A float became current: if it's in a floating pane, focus that.
 fn onCurrentFloat(self: *Daemon, win: i64) !void {
-    self.nvim_session.current_float = win;
+    self.editor.current_float = win;
     const p = self.layerOfWin(win) orelse return;
     try self.rex_session.focus(p.rex_block);
 }
@@ -595,10 +619,10 @@ fn onCurrentFloat(self: *Daemon, win: i64) !void {
 /// A float took focus. Usually before it's drawn, so the next flush gives
 /// its group a floating pane; if it's already showing in a pane, now.
 fn onEnteredFloat(self: *Daemon, win: i64) !void {
-    self.nvim_session.noteEntered(win);
-    if (!self.nvim_session.ready or self.grids.gridOf(win) == null or self.layerOfWin(win) != null) return;
+    self.editor.noteEntered(win);
+    if (!self.editor.ready or self.grids.gridOf(win) == null or self.layerOfWin(win) != null) return;
     try self.reconcileLayers();
-    try self.nvim_session.client.flush();
+    try self.nvim_client.flush();
     try self.draw();
 }
 
@@ -606,16 +630,16 @@ fn onEnteredFloat(self: *Daemon, win: i64) !void {
 /// `policy.enteredWithoutWinEnter` decides: count it as entered, so the reconcile
 /// after this flush gives its group a floating pane, focused once Rex makes it.
 fn noteEnteredWithoutWinEnter(self: *Daemon) void {
-    const win = policy.enteredWithoutWinEnter(&self.grids, self.nvim_session.enteredFloats()) orelse return;
-    self.nvim_session.noteEntered(win);
-    self.nvim_session.current_float = win;
+    const win = policy.enteredWithoutWinEnter(&self.grids, self.editor.enteredFloats()) orelse return;
+    self.editor.noteEntered(win);
+    self.editor.current_float = win;
 }
 
 /// Matches panes to windows, as `policy.reconcile` decides: panes whose
 /// windows closed hang up, ordinary windows are made external, and new
 /// external ones get panes. Then every window is sized to its pane.
 fn reconcile(self: *Daemon) !void {
-    if (!self.nvim_session.ready) return;
+    if (!self.editor.ready) return;
     var todo = try policy.reconcile(self.gpa, &self.panes, &self.grids, &self.changes);
     defer todo.deinit(self.gpa);
     for (todo.gone.items) |win| self.titles.forget(self.gpa, win);
@@ -629,13 +653,13 @@ fn reconcile(self: *Daemon) !void {
     }
     if (todo.stop) return self.stop(.pane_gone);
     for (todo.adopt.items) |win| {
-        const size = if (self.panes.byWin(win)) |p| p.windowSize(self.nvim_session.cmd_rows) else self.newWindowSize(win);
-        try nvim.windows.adopt(self.nvim_session.client, win, size[0], size[1]);
+        const size = if (self.panes.byWin(win)) |p| p.windowSize(self.editor.cmd_rows) else self.newWindowSize(win);
+        try nvim.windows.adopt(self.nvim_client, win, size[0], size[1]);
     }
     for (todo.new_pane.items) |win| try self.newPane(win);
     for (self.panes.list.items) |*p| try self.sizeWindow(p);
     try self.reconcileLayers();
-    try self.nvim_session.client.flush();
+    try self.nvim_client.flush();
 }
 
 /// A guess until the new pane says its size: half the pane it splits, or a
@@ -644,26 +668,24 @@ fn newWindowSize(self: *const Daemon, win: i64) [2]u32 {
     const sp = self.changes.splitOf(win);
     if (self.fixedPlace(sp)) |fx| {
         const size = sizing.fixedPaneSize(fx.fit, sp.side_by_side);
-        return .{ size[0], @max(size[1] -| self.nvim_session.cmd_rows, 1) };
+        return .{ size[0], @max(size[1] -| self.editor.cmd_rows, 1) };
     }
-    return sizing.newWindowSize(self.splitFrom(sp), sp.side_by_side, self.nvim_session.cmd_rows);
+    return sizing.newWindowSize(self.splitFrom(sp), sp.side_by_side, self.editor.cmd_rows);
 }
 
 /// Where fixed-size window `sp` opens: beside the smallest part of Rex's layout that
 /// holds all our tiled panes, like Neovim's :topleft at the editor's edge.
-/// Null for an ordinary split, or before Rex has shown us a layout or the
-/// editor's size.
+/// Null for an ordinary split, or before Rex has shown us a layout.
 fn fixedPlace(self: *const Daemon, sp: nvim.windows.Split) ?struct { anchor: [42]u8, fit: sizing.Fixed } {
     if (sp.fixed_cells == 0) return null;
-    const window = self.nvim_session.editor_size;
-    if (window[0] == 0 or window[1] == 0) return null;
+    const window = self.editor.size;
     const edge = self.rex_layout.edgeAround(OurTiledBlocks{ .panes = &self.panes }) orelse return null;
     const id = self.rex_layout.idOf(edge) orelse return null;
     if (id.len != 42) return null;
     return .{
         .anchor = id[0..42].*,
         // the editor spans the Rex window, so its size is the window's
-        .fit = sizing.fixed(window, self.rex_layout.node(edge).rect, sp.fixed_cells, sp.side_by_side, self.nvim_session.cmd_rows),
+        .fit = sizing.fixed(window, self.rex_layout.node(edge).rect, sp.fixed_cells, sp.side_by_side, self.editor.cmd_rows),
     };
 }
 
@@ -710,7 +732,7 @@ fn onSplitMade(self: *Daemon, pane_id: u32, block: []const u8) !void {
         break :blk null;
     };
     try self.rex_session.disown(block);
-    if (p.neovim_window_handle == self.nvim_session.current_win) try self.rex_session.focus(p.rex_block);
+    if (p.neovim_window_handle == self.editor.current_win) try self.rex_session.focus(p.rex_block);
 }
 
 /// Rex made the floating pane's layer: link it, and focus it if its float is current.
@@ -728,7 +750,7 @@ fn onLayerMade(self: *Daemon, pane_id: u32, block: []const u8, layer: ?[]const u
     const l = &p.layer.?;
     if (layer) |id| l.id = Pane.rexLayer(id) catch null;
     l.bounds_asked -|= 1;
-    if (self.nvim_session.current_float != 0 and self.layerOfWin(self.nvim_session.current_float) == p) try self.rex_session.focus(p.rex_block);
+    if (self.editor.current_float != 0 and self.layerOfWin(self.editor.current_float) == p) try self.rex_session.focus(p.rex_block);
 }
 
 /// The user focused one of our panes in Rex: make its window current.
@@ -736,27 +758,27 @@ fn onRexFocus(self: *Daemon, block: []const u8) !void {
     const p = self.panes.byBlock(block) orelse return;
     if (p.layer) |*l| {
         // clicked into a floating pane: into one of its floats, if not there
-        if (self.nvim_session.current_float != 0 and self.layerOfWin(self.nvim_session.current_float) == p) return;
+        if (self.editor.current_float != 0 and self.layerOfWin(self.editor.current_float) == p) return;
         const win = self.focusableIn(&l.group) orelse return;
-        self.nvim_session.current_float = win;
-        _ = try nvim.windows.setCurrent(self.nvim_session.client, win);
-        try self.nvim_session.client.flush();
+        self.editor.current_float = win;
+        _ = try nvim.windows.setCurrent(self.nvim_client, win);
+        try self.nvim_client.flush();
         return;
     }
     const win = p.neovim_window_handle orelse return;
     // back from a float to the window under it counts as a move
-    if (win == self.nvim_session.current_win and self.nvim_session.current_float == 0) return;
-    self.nvim_session.current_float = 0;
+    if (win == self.editor.current_win and self.editor.current_float == 0) return;
+    self.editor.current_float = 0;
     try self.makeCurrent(p);
-    try self.nvim_session.client.flush();
+    try self.nvim_client.flush();
     try self.draw();
 }
 
 /// A newer view: where our panes sit, so the editor and floats fit.
 fn onLayout(self: *Daemon, wins: []const std.json.Value) !void {
     try self.readLayout(wins);
-    if (self.focusedPane()) |f| try self.nvim_session.fitUiTo(f);
-    try self.nvim_session.client.flush();
+    if (self.focusedPane()) |f| try self.fitUiTo(f);
+    try self.nvim_client.flush();
     try self.draw();
 }
 
@@ -775,7 +797,7 @@ fn readLayout(self: *Daemon, wins: []const std.json.Value) !void {
         try self.rex_layout.read(self.gpa, w);
         const id = rex.Client.getStr(w, "window_id") orelse continue;
         if (id.len == 43) self.rex_session.window = id[0..43].*;
-        self.titles.readWindow(self.gpa, &self.panes, &self.rex_session, w);
+        self.titles.readWindow(self.gpa, &self.panes, w, self.rex_session.windowLabelLanding());
     }
 }
 
@@ -800,7 +822,7 @@ fn onLayerBounds(self: *Daemon, block: []const u8, bounds: rex.layout.Rect) void
 /// grant it (`onFloatsMoved`), and either way they fit what Rex gives.
 fn reconcileLayers(self: *Daemon) !void {
     var buf: [screen.FloatGroups.max_groups]screen.FloatGroups.Group = undefined;
-    const groups = if (self.rex_session.conn != .closed) screen.FloatGroups.find(&self.grids, self.nvim_session.enteredFloats(), &buf) else buf[0..0];
+    const groups = if (self.rex_session.conn != .closed) screen.FloatGroups.find(&self.grids, self.editor.enteredFloats(), &buf) else buf[0..0];
     var i = self.panes.list.items.len;
     while (i > 0) {
         i -= 1;
@@ -958,7 +980,7 @@ fn followLayer(self: *Daemon, p: *Pane) !?u32 {
         n += 1;
     };
     if (n == 0) return null;
-    return try nvim.windows.placeGroup(self.nvim_session.client, wins[0..n], row, col, w, h);
+    return try nvim.windows.placeGroup(self.nvim_client, wins[0..n], row, col, w, h);
 }
 
 /// The floating pane showing float `win`, if one does.
@@ -1060,25 +1082,33 @@ fn sizeWindow(self: *Daemon, p: *Pane) !void {
     if (!p.connected() or p.awaiting_layout) return;
     const win = p.neovim_window_handle orelse return;
     const grid = self.grids.gridOf(win) orelse return;
-    const size = p.windowSize(self.nvim_session.cmd_rows);
+    const size = p.windowSize(self.editor.cmd_rows);
     const last = p.last_asked_win_size;
     if (last.grid == grid and last.cols == size[0] and last.rows == size[1]) return;
     p.last_asked_win_size = .{ .grid = grid, .cols = size[0], .rows = size[1] };
-    try nvim.windows.size(self.nvim_session.client, win, size[0], size[1]);
+    try nvim.windows.size(self.nvim_client, win, size[0], size[1]);
 }
 
 /// Makes the pane's window Neovim's current one, sized to the pane.
 fn makeCurrent(self: *Daemon, pane: *Pane) !void {
     const win = pane.neovim_window_handle.?;
-    self.nvim_session.current_win = win;
-    self.nvim_session.current_win_req = try nvim.windows.setCurrent(self.nvim_session.client, win);
-    try self.nvim_session.fitUiTo(pane);
+    self.editor.current_win = win;
+    self.editor.current_win_req = try nvim.windows.setCurrent(self.nvim_client, win);
+    try self.fitUiTo(pane);
+}
+
+/// Resizes Neovim's UI to fit pane `p`, unless it fits already.
+/// `Editor.pendingSize` decides the size. The resize is flushed.
+fn fitUiTo(self: *Daemon, p: *const Pane) !void {
+    const size = self.editor.pendingSize(p) orelse return;
+    try self.nvim_client.uiTryResize(size[0], size[1]);
+    self.editor.size = size;
 }
 
 /// The pane showing Neovim's current window; before setup, the launcher's.
 fn focusedPane(self: *const Daemon) ?*Pane {
-    if (self.nvim_session.current_win == 0) return self.panes.byId(startup_pane_id);
-    return self.panes.byWin(self.nvim_session.current_win);
+    if (self.editor.current_win == 0) return self.panes.byId(startup_pane_id);
+    return self.panes.byWin(self.editor.current_win);
 }
 
 /// The grid showing the pane's window, if it has one yet.

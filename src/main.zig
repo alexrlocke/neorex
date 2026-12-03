@@ -68,7 +68,7 @@ test {
     _ = @import("daemon/pane_helper.zig");
     _ = @import("daemon/Pane.zig");
     _ = @import("daemon/Panes.zig");
-    _ = @import("daemon/NvimSession.zig");
+    _ = @import("daemon/Editor.zig");
     _ = @import("daemon/WindowChanges.zig");
     _ = @import("daemon/Titles.zig");
     _ = @import("daemon/Surface.zig");

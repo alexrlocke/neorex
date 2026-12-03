@@ -110,7 +110,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, base: []const u8, nvim_args: []co
         .gpa = gpa,
         .io = io,
         .loop = &loop,
-        .nvim_session = .{ .client = &nvim_client },
+        .nvim_client = &nvim_client,
         .rex_session = .{ .gpa = gpa, .client = &rex_client, .session_id = session_id },
         .exe = exe,
         .sock = sock,

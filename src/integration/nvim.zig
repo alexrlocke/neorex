@@ -37,19 +37,6 @@ test "error response" {
     try testing.expect(std.mem.indexOf(u8, r.err.?, "no_such_variable") != null);
 }
 
-test "a resize to the same size isn't sent" {
-    const gpa = testing.allocator;
-    var buf: [256]u8 = undefined;
-    var nvim_client = try testing_nvim.spawn(&buf);
-    defer nvim_client.deinit(gpa);
-    try nvim_client.uiAttach(40, 10, .{});
-    const before = nvim_client.next_id;
-    try nvim_client.uiTryResize(40, 10);
-    try testing.expectEqual(before, nvim_client.next_id);
-    try nvim_client.uiTryResize(30, 8);
-    try testing.expectEqual(before + 1, nvim_client.next_id);
-}
-
 test "connect to a listening neovim" {
     const gpa = testing.allocator;
     const io = testing.io;

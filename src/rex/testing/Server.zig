@@ -45,6 +45,9 @@ pub const session_id = "session:00000000-0000-4000-8000-000000000001";
 /// The id of the session's one window.
 pub const window_id = "window:00000000-0000-4000-8000-000000000001";
 const layer_id = "layer:00000000-0000-4000-8000-000000000001";
+/// The label Rex gives a window until it's named: `Window` and the last 8
+/// characters of its id.
+const default_window_label = "Window " ++ window_id[window_id.len - 8 ..];
 
 /// How long a wait lasts before it fails with `error.TestTimedOut`.
 pub const wait_timeout_ms = 10_000;
@@ -73,6 +76,8 @@ pub const Block = struct {
     closed: bool = false,
     /// The block's node in `nodes`. Unused once the block is closed.
     node: u32,
+    /// The block's label, or null for Rex's default. The server owns it.
+    label: ?[]u8 = null,
 
     /// Whether the program has written `bytes` to its terminal.
     pub fn wrote(self: *const Block, bytes: []const u8) bool {
@@ -114,6 +119,9 @@ nodes: std.ArrayList(Node) = .empty,
 root: ?u32 = null,
 /// The index of the block that has focus.
 focused: ?usize = null,
+/// The window's label, or null for Rex's default, `default_window_label`.
+/// The server owns it.
+window_label: ?[]u8 = null,
 /// The session view's revision, raised on every change to it.
 revision: i64 = 1,
 /// The sequence number of the last message sent.
@@ -233,7 +241,9 @@ pub fn deinit(s: *Server) void {
         _ = std.c.close(b.pty.master);
         if (!b.exited) _ = std.c.waitpid(b.pty.pid, null, 0);
         b.output.deinit(s.gpa);
+        if (b.label) |l| s.gpa.free(l);
     }
+    if (s.window_label) |l| s.gpa.free(l);
     s.blocks.deinit(s.gpa);
     for (s.requests.items) |r| {
         s.gpa.free(r.method);
@@ -284,6 +294,27 @@ pub fn closeBlock(s: *Server, i: usize) !void {
     if (s.focused == i) s.focused = for (s.blocks.items, 0..) |other, j| {
         if (!other.closed) break j;
     } else null;
+    try s.changed();
+}
+
+/// Gives block `i` the label `label`, as a user does by renaming its pane
+/// in Rex. An empty label gives back Rex's default.
+pub fn setBlockLabel(s: *Server, i: usize, label: []const u8) !void {
+    try s.setLabel(&s.blocks.items[i].label, label);
+}
+
+/// Gives the window the label `label`, as a user does by renaming its tab
+/// in Rex. An empty label gives back Rex's default.
+pub fn setWindowLabel(s: *Server, label: []const u8) !void {
+    try s.setLabel(&s.window_label, label);
+}
+
+/// Puts a copy of `label` in `slot`, or null if it's empty, then tells the
+/// client the view changed.
+fn setLabel(s: *Server, slot: *?[]u8, label: []const u8) !void {
+    const new: ?[]u8 = if (label.len > 0) try s.gpa.dupe(u8, label) else null;
+    if (slot.*) |old| s.gpa.free(old);
+    slot.* = new;
     try s.changed();
 }
 
@@ -532,11 +563,11 @@ const Method = enum {
     @"session.new_split",
     @"session.focus_block",
     @"block.close",
+    @"session.set_block_label",
+    @"session.set_window_label",
     // These succeed and change nothing.
     @"session.disown_block",
     @"session.resize_pane",
-    @"session.set_block_label",
-    @"session.set_window_label",
     @"com.superlogical.terminal.resize",
 };
 
@@ -552,6 +583,7 @@ fn answer(s: *Server, id: []const u8, method_name: []const u8, payload: Value) !
             .active_window_id = window_id,
             .windows = .{.{
                 .window_id = window_id,
+                .label = @as([]const u8, s.window_label orelse default_window_label),
                 .focused_block_id = if (s.focused) |i| @as(?[]const u8, &s.blocks.items[i].id) else null,
                 .zoomed_block_id = null,
                 .layers = .{.{
@@ -559,6 +591,7 @@ fn answer(s: *Server, id: []const u8, method_name: []const u8, payload: Value) !
                     .kind = "tiled",
                     .bounds = [4]f64{ 0, 0, 1, 1 },
                     .layout = Layout{ .server = s, .node = s.root },
+                    .blocks = LayerBlocks{ .server = s },
                 }},
             }},
         }),
@@ -578,10 +611,18 @@ fn answer(s: *Server, id: []const u8, method_name: []const u8, payload: Value) !
             try s.closeBlock(i);
             try s.sendResult(id, .{ .revision = s.revision });
         },
+        .@"session.set_block_label" => {
+            const i = s.blockById(Client.getStr(payload, "block_id")) orelse
+                return s.sendError(id, "not_found", "no such block", 404);
+            try s.setBlockLabel(i, Client.getStr(payload, "label") orelse "");
+            try s.sendResult(id, .{ .revision = s.revision });
+        },
+        .@"session.set_window_label" => {
+            try s.setWindowLabel(Client.getStr(payload, "label") orelse "");
+            try s.sendResult(id, .{ .revision = s.revision });
+        },
         .@"session.disown_block",
         .@"session.resize_pane",
-        .@"session.set_block_label",
-        .@"session.set_window_label",
         .@"com.superlogical.terminal.resize",
         => try s.sendResult(id, .{ .revision = s.revision }),
     }
@@ -790,6 +831,22 @@ const Layout = struct {
     }
 };
 
+/// The open blocks of the window's one layer, written as JSON the way
+/// `session.view` gives them: each with its id and its label, which is
+/// `null` for Rex's default.
+const LayerBlocks = struct {
+    server: *const Server,
+
+    pub fn jsonStringify(self: LayerBlocks, jw: anytype) !void {
+        try jw.beginArray();
+        for (self.server.blocks.items) |*b| {
+            if (b.closed) continue;
+            try jw.write(.{ .block_id = &b.id, .label = b.label });
+        }
+        try jw.endArray();
+    }
+};
+
 // Sending
 
 /// Answers request `id` with `payload`.
@@ -808,11 +865,14 @@ fn sendError(s: *Server, id: []const u8, code: []const u8, message: []const u8, 
     });
 }
 
-/// Sends `message` as JSON in a text frame.
+/// Sends `message` as JSON in a text frame. A program can hang up right
+/// after its last requests, as one does when it exits, so a failed write
+/// is ignored. The server still carries out the requests it has, and
+/// finds the connection closed at its next read.
 fn send(s: *Server, message: anytype) !void {
     const text = try std.json.Stringify.valueAlloc(s.gpa, message, .{});
     defer s.gpa.free(text);
-    try s.writeFrame(.text, text);
+    s.writeFrame(.text, text) catch {};
 }
 
 /// Sends `payload` as one whole frame. Servers don't mask their frames.

@@ -104,6 +104,53 @@ test "the daemon ends cleanly and leaves no files behind" {
     }
 }
 
+test "the pane and the tab are named after the file, and put back on exit" {
+    const cases = [_]struct {
+        name: []const u8,
+        /// The launching pane's label before neorex starts. Empty is Rex's
+        /// default.
+        pane_label: []const u8,
+        /// The tab's label before neorex starts. Empty is Rex's default.
+        tab_label: []const u8,
+    }{
+        .{ .name = "Rex's default labels", .pane_label = "", .tab_label = "" },
+        // A tab the user named keeps its name.
+        .{ .name = "labels the user gave", .pane_label = "server", .tab_label = "work" },
+    };
+    try requireNvim();
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.name});
+        var server: Server = try .init(testing.allocator, testing.io, testing.environ);
+        defer server.deinit();
+        errdefer printDiagnostics(&server);
+
+        const first = try server.openWindow(neorex_argv);
+        try server.setBlockLabel(first, c.pane_label);
+        try server.setWindowLabel(c.tab_label);
+        try server.waitForOutput(first, empty_window);
+
+        // The pane takes the file's name. So does the tab, unless the user
+        // named it.
+        try server.typeInto(first, ":edit notes.txt\r");
+        try waitForLabels(&server, first, "notes.txt", if (c.tab_label.len > 0) c.tab_label else "notes.txt");
+
+        try server.typeInto(first, ":qa!\r");
+        try waitForLabels(&server, first, c.pane_label, c.tab_label);
+    }
+}
+
+/// Waits until block `i` has the label `pane` and the window has the label
+/// `tab`. Empty is Rex's default.
+fn waitForLabels(s: *Server, i: usize, pane: []const u8, tab: []const u8) !void {
+    const Wanted = struct { i: usize, pane: []const u8, tab: []const u8 };
+    try s.waitUntil(Wanted{ .i = i, .pane = pane, .tab = tab }, struct {
+        fn done(w: Wanted, server: *const Server) bool {
+            return std.mem.eql(u8, server.blocks.items[w.i].label orelse "", w.pane) and
+                std.mem.eql(u8, server.window_label orelse "", w.tab);
+        }
+    }.done);
+}
+
 /// The escape sequence (OSC 2) that sets a terminal's title to `name`.
 fn title(comptime name: []const u8) []const u8 {
     return "\x1b]2;" ++ name ++ "\x1b\\";

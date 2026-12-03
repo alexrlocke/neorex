@@ -21,8 +21,6 @@ out: Io.File.Writer,
 /// Splits Neovim's stdout into messages.
 framer: Framer = .{},
 next_id: u32 = 1,
-/// The UI size last sent, as columns and rows.
-ui_size: [2]u32 = .{ 0, 0 },
 
 /// Starts `argv`, which must include `--embed`. Requests buffer in `buffer`.
 /// Neovim's stderr is inherited.
@@ -135,18 +133,16 @@ pub fn uiAttach(self: *Nvim, cols: u32, rows: u32, options: UiOptions) !void {
     try msgpack.writeStr(w, "stdin_tty");
     try msgpack.writeBool(w, options.stdin_tty);
     try self.flush();
-    self.ui_size = .{ cols, rows };
 }
 
-/// Asks to resize the UI and flushes. Neovim answers with grid_resize. Does
-/// nothing for the size it already has: every resize redraws the whole screen.
+/// Asks to resize the UI and flushes. Neovim answers with grid_resize.
+/// Every resize redraws the whole screen, so avoid asking for the size
+/// the UI already is.
 pub fn uiTryResize(self: *Nvim, cols: u32, rows: u32) !void {
-    if (self.ui_size[0] == cols and self.ui_size[1] == rows) return;
     _ = try self.request("nvim_ui_try_resize", 2);
     try msgpack.writeInt(self.writer(), cols);
     try msgpack.writeInt(self.writer(), rows);
     try self.flush();
-    self.ui_size = .{ cols, rows };
 }
 
 /// Asks for grid `grid` (a window's) to be `cols` x `rows`. Doesn't flush.
