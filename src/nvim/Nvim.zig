@@ -79,9 +79,14 @@ pub fn writer(self: *Nvim) *Io.Writer {
     return &self.out.interface;
 }
 
-/// Sends everything written so far.
+/// Sends everything written so far. Fails with `error.NvimExited` if
+/// Neovim has exited, which it can do right after sending a message,
+/// before reading our answer.
 pub fn flush(self: *Nvim) !void {
-    try self.out.interface.flush();
+    self.out.interface.flush() catch |err| {
+        if (self.out.err) |e| if (e == error.BrokenPipe) return error.NvimExited;
+        return err;
+    };
 }
 
 /// Answers request `id` with an error, so Neovim stops waiting, and flushes.

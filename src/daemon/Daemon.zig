@@ -106,7 +106,13 @@ pub fn run(self: *Daemon, server: *net.Server) !StopReason {
         var helper_waiting = false;
         for (try self.loop.wait(&events)) |e| {
             if (tokenOf(e) == .helper_listener) helper_waiting = true;
-            try self.handle(e);
+            self.handle(e) catch |err| switch (err) {
+                // Neovim can exit before reading our answers to its last
+                // messages, as it does on `:qa`. That's the same as
+                // reading that it exited.
+                error.NvimExited => self.stop(.nvim_exited),
+                else => return err,
+            };
             if (self.stopped != null) break;
         }
         // between batches, so no stale event reaches a new pane
@@ -115,7 +121,10 @@ pub fn run(self: *Daemon, server: *net.Server) !StopReason {
                 std.debug.print("neorex daemon: a pane failed: {t}\n", .{err});
             };
         }
-        if (self.stopped == null) try self.afterBatch();
+        if (self.stopped == null) self.afterBatch() catch |err| switch (err) {
+            error.NvimExited => self.stop(.nvim_exited),
+            else => return err,
+        };
     }
     return self.stopped.?;
 }
