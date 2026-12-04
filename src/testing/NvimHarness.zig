@@ -7,12 +7,13 @@ const Grids = @import("screen").Grids;
 const nvim = @import("nvim");
 
 const msgpack = @import("msgpack");
+const lua_notes = @import("lua_notes");
 
 const NvimHarness = @This();
 
 nvim_client: nvim.Nvim,
 grids: Grids = .{},
-notes: std.ArrayList(nvim.windows.Note) = .empty,
+notes: std.ArrayList(lua_notes.Note) = .empty,
 /// Each window's last title, copied: a note's points into the read buffer.
 titles: std.AutoArrayHashMapUnmanaged(i64, []u8) = .empty,
 setup_id: u32 = 0,
@@ -57,7 +58,7 @@ pub fn until(h: *NvimHarness, comptime done: fn (*NvimHarness) bool) !bool {
                     h.options = try nvim.Options.decode(&params, &problems);
                     h.problems = problems.buffered();
                     h.options_sent += 1;
-                } else if (try nvim.windows.parseNote(n.method, &params)) |note| switch (note) {
+                } else if (try lua_notes.parseNote(n.method, &params)) |note| switch (note) {
                     .title => |t| {
                         const name = try gpa.dupe(u8, t.name);
                         if (try h.titles.fetchPut(gpa, t.win, name)) |old| gpa.free(old.value);
@@ -72,9 +73,9 @@ pub fn until(h: *NvimHarness, comptime done: fn (*NvimHarness) bool) !bool {
                 }
                 var result = r.result;
                 if (r.id == h.chan_id) {
-                    h.setup_id = try nvim.windows.setup(&h.nvim_client, try nvim.windows.parseChannel(&result), 40, 9);
+                    h.setup_id = try nvim.windows.setup(&h.nvim_client, try lua_notes.parseChannel(&result), 40, 9);
                     try h.nvim_client.flush();
-                } else if (r.id == h.setup_id) h.wins = try nvim.windows.parseSetup(&result);
+                } else if (r.id == h.setup_id) h.wins = try lua_notes.parseSetup(&result);
             },
             .request => |r| try h.nvim_client.respondError(r.id, "test"),
         };
@@ -97,7 +98,7 @@ pub fn lastCurrent(h: *const NvimHarness) i64 {
     return 0;
 }
 
-pub fn splitNote(h: *const NvimHarness, win: i64) ?nvim.windows.Note {
+pub fn splitNote(h: *const NvimHarness, win: i64) ?lua_notes.Note {
     for (h.notes.items) |n| if (n == .split and n.split.win == win) return n;
     return null;
 }

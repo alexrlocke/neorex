@@ -86,8 +86,8 @@ zig build test -Dgolden   # also the golden tests; downloads Ghostty once
 ```
 
 `zig build test` runs `test:unit` (the app and each module; `test:nvim`,
-`test:screen` and so on run one), `test:integration` (against your `nvim`) and
-`test:fmt`. `-Dtest-filter="name"` runs only matching tests. Tests that need
+`test:screen` and so on run one), `test:integration` (neorex's parts, and
+neorex itself in a fake Rex server, against your `nvim`) and `test:fmt`. `-Dtest-filter="name"` runs only matching tests. Tests that need
 Neovim skip without it; `-Dnvim-required` fails them instead, as CI does.
 `nix develop` has the Zig and Neovim nightly CI uses. `zig build -l`
 lists every step.

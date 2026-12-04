@@ -21,8 +21,6 @@ out: Io.File.Writer,
 /// Splits Neovim's stdout into messages.
 framer: Framer = .{},
 next_id: u32 = 1,
-/// The UI size last sent, as columns and rows.
-ui_size: [2]u32 = .{ 0, 0 },
 
 /// Starts `argv`, which must include `--embed`. Requests buffer in `buffer`.
 /// Neovim's stderr is inherited.
@@ -79,9 +77,14 @@ pub fn writer(self: *Nvim) *Io.Writer {
     return &self.out.interface;
 }
 
-/// Sends everything written so far.
+/// Sends everything written so far. Fails with `error.NvimExited` if
+/// Neovim has exited, which it can do right after sending a message,
+/// before reading our answer.
 pub fn flush(self: *Nvim) !void {
-    try self.out.interface.flush();
+    self.out.interface.flush() catch |err| {
+        if (self.out.err) |e| if (e == error.BrokenPipe) return error.NvimExited;
+        return err;
+    };
 }
 
 /// Answers request `id` with an error, so Neovim stops waiting, and flushes.
@@ -130,18 +133,16 @@ pub fn uiAttach(self: *Nvim, cols: u32, rows: u32, options: UiOptions) !void {
     try msgpack.writeStr(w, "stdin_tty");
     try msgpack.writeBool(w, options.stdin_tty);
     try self.flush();
-    self.ui_size = .{ cols, rows };
 }
 
-/// Asks to resize the UI and flushes. Neovim answers with grid_resize. Does
-/// nothing for the size it already has: every resize redraws the whole screen.
+/// Asks to resize the UI and flushes. Neovim answers with grid_resize.
+/// Every resize redraws the whole screen, so avoid asking for the size
+/// the UI already is.
 pub fn uiTryResize(self: *Nvim, cols: u32, rows: u32) !void {
-    if (self.ui_size[0] == cols and self.ui_size[1] == rows) return;
     _ = try self.request("nvim_ui_try_resize", 2);
     try msgpack.writeInt(self.writer(), cols);
     try msgpack.writeInt(self.writer(), rows);
     try self.flush();
-    self.ui_size = .{ cols, rows };
 }
 
 /// Asks for grid `grid` (a window's) to be `cols` x `rows`. Doesn't flush.
@@ -170,7 +171,12 @@ pub fn readFd(self: *const Nvim) std.posix.fd_t {
 /// Neovim has exited. Invalidates messages from `next`.
 pub fn read(self: *Nvim, gpa: Allocator) !bool {
     var buf: [64 * 1024]u8 = undefined;
-    const n = try std.posix.read(self.readFd(), &buf);
+    const n = std.posix.read(self.readFd(), &buf) catch |err| switch (err) {
+        // Neovim closed its socket with our last writes still unread, as
+        // it can when it quits.
+        error.ConnectionResetByPeer => return false,
+        else => return err,
+    };
     if (n == 0) return false;
     try self.framer.feed(gpa, buf[0..n]);
     return true;

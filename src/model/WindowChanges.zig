@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const windows = @import("nvim").windows;
+const lua_notes = @import("lua_notes");
 const Grids = @import("screen").Grids;
 
 const WindowChanges = @This();
@@ -19,7 +19,7 @@ reopening: std.AutoArrayHashMapUnmanaged(i64, void) = .empty,
 splits: std.AutoArrayHashMapUnmanaged(i64, PendingSplit) = .empty,
 
 const PendingSplit = struct {
-    split: windows.Split,
+    split: lua_notes.Split,
     /// Whether Neovim has drawn the window yet. Some take a few flushes to
     /// appear (neo-tree's), so a split is kept until its window has been
     /// drawn and then gone.
@@ -85,17 +85,17 @@ pub fn takeReopening(self: *WindowChanges, win: i64) bool {
     return self.reopening.swapRemove(win);
 }
 
-pub fn noteSplit(self: *WindowChanges, gpa: Allocator, sp: windows.Split) !void {
+pub fn noteSplit(self: *WindowChanges, gpa: Allocator, sp: lua_notes.Split) !void {
     try self.splits.put(gpa, sp.win, .{ .split = sp });
 }
 
 /// `win` has a fixed size, if it's still waiting for a pane.
-pub fn noteFixed(self: *WindowChanges, fx: windows.Fixed) void {
+pub fn noteFixed(self: *WindowChanges, fx: lua_notes.Fixed) void {
     if (self.splits.getPtr(fx.win)) |pending| pending.split.fixed_cells = fx.cells;
 }
 
 /// Where Neovim put `win`; beside the current window if it didn't say.
-pub fn splitOf(self: *const WindowChanges, win: i64) windows.Split {
+pub fn splitOf(self: *const WindowChanges, win: i64) lua_notes.Split {
     return if (self.splits.get(win)) |pending| pending.split else .{ .win = win, .side_by_side = true, .before = false, .from = 0 };
 }
 

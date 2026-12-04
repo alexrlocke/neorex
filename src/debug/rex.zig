@@ -72,7 +72,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, socket_path: []const u8) !void {
                         // creating made us the owner, which sizes it; let the app size it instead
                         if (r.id == split_id) _ = try rex_client.request(gpa, "session.disown_block", .{
                             .session_id = session_id,
-                            .block_ids = rex.Client.get(r.result.ok, "block_ids") orelse .null,
+                            .block_ids = rex.json.get(r.result.ok, "block_ids") orelse .null,
                         });
                         // the split names the session, so it waits for the attach
                         if (r.id == attach_id) split_id = try rex_client.request(gpa, "session.new_split", .{

@@ -1,9 +1,13 @@
-//! The daemon's policy: what it does next, decided from its state alone.
-//! Each function here reads the panes and what Neovim last drew, updates the
-//! daemon's own bookkeeping, and says what to do; Daemon is the mechanism,
-//! doing it by talking to Neovim, Rex and the panes' terminals. So the
-//! decisions are tested here, with no Neovim or Rex. A subject that grows
-//! big enough gets its own file, as sizing.zig is.
+//! The daemon's decisions about what to do next, made from the model alone.
+//!
+//! Each function here reads the panes and what Neovim last drew, updates
+//! the model, and returns what should happen. It never does it. Daemon
+//! (src/daemon/Daemon.zig) carries it out by talking to Neovim, Rex and the
+//! panes' terminals. Keeping the deciding apart from the doing means the
+//! decisions are tested here with no Neovim or Rex running.
+//!
+//! When one subject grows big enough, it moves to its own file in this
+//! module, as sizes did to sizing.zig.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -80,7 +84,7 @@ pub fn reconcile(gpa: Allocator, panes: *Panes, grids: *const Grids, changes: *W
 /// A pane kept for a reopened window. Closed panes keep their windows, so
 /// they never count.
 fn waitingPane(panes: *const Panes) ?*Pane {
-    for (panes.list.items) |*p| if (p.layer == null and p.neovim_window_handle == null and p.terminal_surface != null) return p;
+    for (panes.list.items) |*p| if (p.layer == null and p.neovim_window_handle == null and p.connected()) return p;
     return null;
 }
 
@@ -113,7 +117,7 @@ pub const Focus = union(enum) {
 pub fn focus(panes: *const Panes, told: bool, waited: bool) Focus {
     var known = false;
     var any = false;
-    for (panes.list.items) |p| if (p.terminal_surface) |s| if (s.forwarder.focused) |f| {
+    for (panes.list.items) |p| if (p.terminal_focused) |f| {
         known = true;
         any = any or f;
     };
@@ -123,7 +127,6 @@ pub fn focus(panes: *const Panes, told: bool, waited: bool) Focus {
 }
 
 const testing = std.testing;
-const Surface = @import("Surface.zig");
 
 /// A pane in a test: its window (0 for none), whether its terminal is
 /// connected, and its terminal's focus.
@@ -133,33 +136,19 @@ const TestPane = struct {
     focused: ?bool = null,
 };
 
-/// Panes for a test, with stand-in terminals: these decisions only check a
-/// pane has one, and read its focus.
-const TestPanes = struct {
-    panes: Panes = .{},
-    surfaces: [8]Surface = undefined,
-
-    fn init(self: *TestPanes, specs: []const TestPane) !void {
-        for (specs, 0..) |spec, i| {
-            self.surfaces[i] = .{ .helper_socket = undefined, .terminal = undefined };
-            self.surfaces[i].forwarder.focused = spec.focused;
-            try self.panes.list.append(testing.allocator, .{
-                .id = @intCast(i),
-                .neovim_window_handle = if (spec.win != 0) spec.win else null,
-                .terminal_surface = if (spec.connected) &self.surfaces[i] else null,
-            });
-        }
-    }
-
-    fn deinit(self: *TestPanes) void {
-        // not Panes.deinit: the terminals are stand-ins
-        self.panes.list.deinit(testing.allocator);
-    }
-
-    fn win(self: *const TestPanes, i: usize) ?i64 {
-        return self.panes.list.items[i].neovim_window_handle;
-    }
-};
+/// Builds the panes for a test, one for each spec, with ids counting up
+/// from 0. Free them with `Panes.deinit`.
+fn testPanes(specs: []const TestPane) !Panes {
+    var panes: Panes = .{};
+    errdefer panes.deinit(testing.allocator);
+    for (specs, 0..) |spec, i| _ = try panes.add(testing.allocator, .{
+        .id = @intCast(i),
+        .neovim_window_handle = if (spec.win != 0) spec.win else null,
+        .terminal_size = if (spec.connected) .{ 80, 24 } else null,
+        .terminal_focused = spec.focused,
+    });
+    return panes;
+}
 
 /// Neovim's windows as a flush left them, one grid each.
 fn testGrids(wins: []const Grids.Win) !Grids {
@@ -259,9 +248,8 @@ test reconcile {
     for (cases) |c| {
         errdefer std.debug.print("case: {s}\n", .{c.name});
         const gpa = testing.allocator;
-        var tp: TestPanes = .{};
-        defer tp.deinit();
-        try tp.init(c.panes);
+        var panes = try testPanes(c.panes);
+        defer panes.deinit(gpa);
         var grids = try testGrids(c.wins);
         defer grids.deinit(gpa);
         var changes: WindowChanges = .{};
@@ -269,7 +257,7 @@ test reconcile {
         for (c.reopening) |w| try changes.markReopening(gpa, w);
         for (c.closing) |w| try changes.markClosing(gpa, w);
 
-        var r = try reconcile(gpa, &tp.panes, &grids, &changes);
+        var r = try reconcile(gpa, &panes, &grids, &changes);
         defer r.deinit(gpa);
 
         try testing.expectEqualSlices(i64, c.want_gone, r.gone.items);
@@ -277,27 +265,26 @@ test reconcile {
         try testing.expectEqual(c.want_stop, r.stop);
         try testing.expectEqualSlices(i64, c.want_adopt, r.adopt.items);
         try testing.expectEqualSlices(i64, c.want_new_pane, r.new_pane.items);
-        for (c.want_closed) |i| try testing.expectEqual(Pane.Close.window_closed, tp.panes.list.items[i].closing.?);
-        if (c.want_wins) |want| for (want, 0..) |w, i| try testing.expectEqual(w, tp.win(i));
+        for (c.want_closed) |i| try testing.expectEqual(Pane.Close.window_closed, panes.list.items[i].closing.?);
+        if (c.want_wins) |want| for (want, 0..) |w, i| try testing.expectEqual(w, panes.list.items[i].neovim_window_handle);
     }
 }
 
 test "reconcile: an ordinary window is asked to become external once" {
     const gpa = testing.allocator;
-    var tp: TestPanes = .{};
-    defer tp.deinit();
-    try tp.init(&.{.{ .win = 1000 }});
+    var panes = try testPanes(&.{.{ .win = 1000 }});
+    defer panes.deinit(gpa);
     var grids = try testGrids(&.{ ext(1000), .{ .win = 1002, .kind = .ordinary } });
     defer grids.deinit(gpa);
     var changes: WindowChanges = .{};
     defer changes.deinit(gpa);
 
-    var first = try reconcile(gpa, &tp.panes, &grids, &changes);
+    var first = try reconcile(gpa, &panes, &grids, &changes);
     defer first.deinit(gpa);
     try testing.expectEqualSlices(i64, &.{1002}, first.adopt.items);
 
     // the next flush, before Neovim has done it
-    var again = try reconcile(gpa, &tp.panes, &grids, &changes);
+    var again = try reconcile(gpa, &panes, &grids, &changes);
     defer again.deinit(gpa);
     try testing.expectEqualSlices(i64, &.{}, again.adopt.items);
 }
@@ -321,10 +308,9 @@ test focus {
         errdefer std.debug.print("case: {s}\n", .{c.name});
         var specs: [8]TestPane = undefined;
         for (c.focused, 0..) |f, i| specs[i] = .{ .win = 1000 + @as(i64, @intCast(i)), .focused = f };
-        var tp: TestPanes = .{};
-        defer tp.deinit();
-        try tp.init(specs[0..c.focused.len]);
-        try testing.expectEqual(c.want, focus(&tp.panes, c.told, c.waited));
+        var panes = try testPanes(specs[0..c.focused.len]);
+        defer panes.deinit(testing.allocator);
+        try testing.expectEqual(c.want, focus(&panes, c.told, c.waited));
     }
 }
 
