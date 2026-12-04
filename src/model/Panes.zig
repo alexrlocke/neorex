@@ -9,8 +9,8 @@ const FloatGroups = @import("screen").FloatGroups;
 const Panes = @This();
 
 list: std.ArrayList(Pane) = .empty,
-/// Never reused, so a stale token can't reach a newer pane. 0 is the startup pane.
-next_id: u32 = 1,
+/// Never reused, so a stale token can't reach a newer pane.
+next_id: u32 = Pane.startup_id + 1,
 
 /// Frees every pane. Their terminals are Daemon's to hang up.
 pub fn deinit(self: *Panes, gpa: Allocator) void {
@@ -86,7 +86,7 @@ test "ids are never reused" {
 test "finds a pane by id, window or block" {
     var panes: Panes = .{};
     defer panes.deinit(testing.allocator);
-    const block = try Pane.rexBlock("block:01a1891d-7ec1-77ef-b35e-a77e39f0e0e1");
+    const block = try @import("rex").ids.block("block:01a1891d-7ec1-77ef-b35e-a77e39f0e0e1");
     const p = try panes.addForWindow(testing.allocator, 1000);
     p.rex_block = block;
     const id = p.id;

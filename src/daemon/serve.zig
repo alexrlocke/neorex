@@ -7,7 +7,6 @@ const std = @import("std");
 const net = std.Io.net;
 const Loop = @import("loop.zig").Loop;
 const Daemon = @import("Daemon.zig");
-const Pane = @import("Pane.zig");
 const Surface = @import("Surface.zig");
 const pane = @import("pane_helper.zig");
 
@@ -71,7 +70,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, base: []const u8, nvim_args: []co
         _ = std.c.close(devnull);
     }
 
-    const rex_block: ?Pane.RexBlock = if (env("REX_BLOCK")) |b| Pane.rexBlock(b) catch blk: {
+    const rex_block: ?rex.ids.Block = if (env("REX_BLOCK")) |b| rex.ids.block(b) catch blk: {
         std.debug.print("neorex daemon: REX_BLOCK isn't a block id: {s}\n", .{b});
         break :blk null;
     } else null;

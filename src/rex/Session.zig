@@ -4,6 +4,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Client = @import("Client.zig");
+const json = @import("json.zig");
 const WebSocket = @import("WebSocket.zig");
 const ids = @import("ids.zig");
 
@@ -232,7 +233,7 @@ pub fn onResponse(self: *Session, res: Client.Response) !?Update {
 /// Only a newer session view matters.
 fn onEvent(self: *Session, event: Client.Event) !void {
     if (!std.mem.eql(u8, event.name, "session_view_changed")) return;
-    const rev = Client.getInt(event.payload, "revision") orelse return;
+    const rev = json.getInt(event.payload, "revision") orelse return;
     if (rev > self.view.rev) try self.fetchView();
 }
 
@@ -293,21 +294,21 @@ fn onNewLayerResult(pane_id: u32, result: Client.Result) Update {
         logUnexpectedResponse(.{ .new_layer = pane_id }, "block_ids");
         return .{ .layer_failed = .{ .pane = pane_id } };
     };
-    return .{ .layer_made = .{ .pane = pane_id, .block = block, .layer = Client.getStr(ok, "layer_id") } };
+    return .{ .layer_made = .{ .pane = pane_id, .block = block, .layer = json.getStr(ok, "layer_id") } };
 }
 
 /// The block a split made.
 fn newBlockId(ok: std.json.Value) ?[]const u8 {
-    const block_ids = Client.get(ok, "block_ids") orelse return null;
+    const block_ids = json.get(ok, "block_ids") orelse return null;
     if (block_ids != .array or block_ids.array.items.len == 0) return null;
-    return Client.str(block_ids.array.items[0]);
+    return json.str(block_ids.array.items[0]);
 }
 
 /// Records the revision our label change landed at.
 fn onSetWindowLabelResult(self: *Session, result: Client.Result) void {
     self.window_label.in_flight -|= 1;
     if (result == .ok) {
-        const rev = Client.getInt(result.ok, "revision") orelse 0;
+        const rev = json.getInt(result.ok, "revision") orelse 0;
         if (rev > self.window_label.applied_rev) self.window_label.applied_rev = rev;
     }
 }
@@ -319,7 +320,7 @@ fn onFocusBlockResult(self: *Session, result: Client.Result) !void {
     pending_focus.in_flight -= 1;
     switch (result) {
         .ok => |val| {
-            const rev = Client.getInt(val, "revision") orelse 0;
+            const rev = json.getInt(val, "revision") orelse 0;
             if (rev > pending_focus.applied_rev) pending_focus.applied_rev = rev;
         },
         // refused => need to ask for view
@@ -356,14 +357,14 @@ fn fetchView(self: *Session) !void {
 /// Skips views no newer than the last one read. Layout comes first, then
 /// any focus change.
 fn applyView(self: *Session, snapshot: std.json.Value) ?Update {
-    const rev = Client.getInt(snapshot, "revision") orelse return null;
+    const rev = json.getInt(snapshot, "revision") orelse return null;
     if (rev <= self.view.rev) return null;
     self.view.rev = rev;
     const focus_update = if (findFocusedBlock(snapshot)) |block| self.applyFocus(block, rev) else blk: {
         logUnexpectedResponse(.view, "focused block");
         break :blk null;
     };
-    const windows = Client.get(snapshot, "windows") orelse return focus_update;
+    const windows = json.get(snapshot, "windows") orelse return focus_update;
     if (windows != .array) return focus_update;
     if (focus_update) |u| self.queued_focus = u.focus_moved;
     return .{ .layout = windows.array.items };
@@ -371,13 +372,13 @@ fn applyView(self: *Session, snapshot: std.json.Value) ?Update {
 
 /// The focused block of the active window.
 fn findFocusedBlock(snapshot: std.json.Value) ?ids.Block {
-    const active_id = Client.getStr(snapshot, "active_window_id") orelse return null;
-    const windows = Client.get(snapshot, "windows") orelse return null;
+    const active_id = json.getStr(snapshot, "active_window_id") orelse return null;
+    const windows = json.get(snapshot, "windows") orelse return null;
     if (windows != .array) return null;
     for (windows.array.items) |win| {
-        const win_id = Client.getStr(win, "window_id") orelse continue;
+        const win_id = json.getStr(win, "window_id") orelse continue;
         if (std.mem.eql(u8, win_id, active_id)) {
-            const block = Client.getStr(win, "focused_block_id") orelse return null;
+            const block = json.getStr(win, "focused_block_id") orelse return null;
             return ids.block(block) catch null;
         }
     }

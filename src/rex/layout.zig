@@ -4,7 +4,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
-const Client = @import("Client.zig");
+const json = @import("json.zig");
 
 /// Where a block or layer sits in its window, as fractions: x, y, w, h.
 pub const Rect = [4]f64;
@@ -29,7 +29,7 @@ pub const Window = struct {
 pub fn readWindow(gpa: Allocator, window: Value) Allocator.Error!Window {
     var out: Window = .{};
     errdefer out.deinit(gpa);
-    const layers = Client.get(window, "layers") orelse return out;
+    const layers = json.get(window, "layers") orelse return out;
     if (layers != .array) return out;
     for (layers.array.items) |layer| {
         switch (Kind.of(layer)) {
@@ -46,7 +46,7 @@ const Kind = enum {
 
     /// A layer's kind. Anything not tiled counts as floating.
     fn of(layer: Value) Kind {
-        return Client.getEnum(Kind, layer, "kind") orelse .floating;
+        return json.getEnum(Kind, layer, "kind") orelse .floating;
     }
 };
 
@@ -54,7 +54,7 @@ const Kind = enum {
 
 /// Adds every block in a tiled layer, and its rect.
 fn readTiled(gpa: Allocator, layer: Value, out: *std.ArrayList(Placed)) Allocator.Error!void {
-    try findBlocks(gpa, Client.get(layer, "layout") orelse return, out);
+    try findBlocks(gpa, json.get(layer, "layout") orelse return, out);
 }
 
 /// Finds the blocks anywhere under layout node `node`.
@@ -72,7 +72,7 @@ fn findBlocks(gpa: Allocator, node: Value, out: *std.ArrayList(Placed)) Allocato
 
 /// The block at layout node `object`, if it is one: it has an id and a valid rect.
 fn blockAt(object: std.json.ObjectMap) ?Placed {
-    const block = Client.str(object.get("block_id")) orelse return null;
+    const block = json.str(object.get("block_id")) orelse return null;
     const rect = asRect(object.get("rect")) orelse return null;
     return .{ .block = block, .rect = rect };
 }
@@ -81,10 +81,10 @@ fn blockAt(object: std.json.ObjectMap) ?Placed {
 
 /// Adds a floating layer's first block, and the layer's bounds.
 fn readFloating(gpa: Allocator, layer: Value, out: *std.ArrayList(Placed)) Allocator.Error!void {
-    const bounds = asRect(Client.get(layer, "bounds")) orelse return;
-    const blocks = Client.get(layer, "blocks") orelse return;
+    const bounds = asRect(json.get(layer, "bounds")) orelse return;
+    const blocks = json.get(layer, "blocks") orelse return;
     if (blocks != .array or blocks.array.items.len == 0) return;
-    const block = Client.getStr(blocks.array.items[0], "block_id") orelse return;
+    const block = json.getStr(blocks.array.items[0], "block_id") orelse return;
     try out.append(gpa, .{ .block = block, .rect = bounds });
 }
 
@@ -117,8 +117,8 @@ const Read = struct {
     parsed: std.json.Parsed(Value),
     window: Window,
 
-    fn init(json: []const u8) !Read {
-        const parsed = try std.json.parseFromSlice(Value, testing.allocator, json, .{});
+    fn init(text: []const u8) !Read {
+        const parsed = try std.json.parseFromSlice(Value, testing.allocator, text, .{});
         errdefer parsed.deinit();
         return .{ .parsed = parsed, .window = try readWindow(testing.allocator, parsed.value) };
     }
@@ -181,8 +181,8 @@ test "bad rects and missing fields are skipped" {
 }
 
 test "a window without layers has no blocks" {
-    for ([_][]const u8{ "{}", "{\"layers\": \"not a list\"}", "[]" }) |json| {
-        var r: Read = try .init(json);
+    for ([_][]const u8{ "{}", "{\"layers\": \"not a list\"}", "[]" }) |text| {
+        var r: Read = try .init(text);
         defer r.deinit();
         try testing.expectEqual(@as(usize, 0), r.window.tiled.items.len);
         try testing.expectEqual(@as(usize, 0), r.window.floating.items.len);

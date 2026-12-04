@@ -43,6 +43,16 @@ pub fn build(b: *std.Build) void {
     nvim_mod.addImport("msgpack", msgpack_mod);
     nvim_mod.addImport("term", term_mod);
 
+    // the daemon's state, and the decisions made from it, with no I/O
+    const model_mod = b.createModule(.{
+        .root_source_file = b.path("src/model/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    model_mod.addImport("rex", rex_mod);
+    model_mod.addImport("screen", screen_mod);
+    model_mod.addImport("nvim", nvim_mod);
+
     const exe = b.addExecutable(.{
         .name = "neorex",
         .root_module = b.createModule(.{
@@ -60,6 +70,7 @@ pub fn build(b: *std.Build) void {
     exe.root_module.addImport("msgpack", msgpack_mod);
     exe.root_module.addImport("screen", screen_mod);
     exe.root_module.addImport("nvim", nvim_mod);
+    exe.root_module.addImport("model", model_mod);
 
     b.installArtifact(exe);
     // the colorscheme and lualine theme; neorex finds them from its own path
@@ -105,6 +116,7 @@ pub fn build(b: *std.Build) void {
         .{ "msgpack", msgpack_mod },
         .{ "screen", screen_mod },
         .{ "nvim", nvim_mod },
+        .{ "model", model_mod },
     }) |unit| {
         const tests = b.addTest(.{
             .name = b.fmt("test-{s}", .{unit[0]}),

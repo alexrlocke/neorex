@@ -1,9 +1,13 @@
-//! The daemon's policy: what it does next, decided from its state alone.
-//! Each function here reads the panes and what Neovim last drew, updates the
-//! daemon's own bookkeeping, and says what to do; Daemon is the mechanism,
-//! doing it by talking to Neovim, Rex and the panes' terminals. So the
-//! decisions are tested here, with no Neovim or Rex. A subject that grows
-//! big enough gets its own file, as sizing.zig is.
+//! The daemon's decisions about what to do next, made from the model alone.
+//!
+//! Each function here reads the panes and what Neovim last drew, updates
+//! the model, and returns what should happen. It never does it. Daemon
+//! (src/daemon/Daemon.zig) carries it out by talking to Neovim, Rex and the
+//! panes' terminals. Keeping the deciding apart from the doing means the
+//! decisions are tested here with no Neovim or Rex running.
+//!
+//! When one subject grows big enough, it moves to its own file in this
+//! module, as sizes did to sizing.zig.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;

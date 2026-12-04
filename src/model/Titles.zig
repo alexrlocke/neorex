@@ -38,9 +38,6 @@ window_label: ?[]u8 = null,
 /// so it keeps that name.
 window_named: bool = false,
 
-/// The id `Pane.startup` gives the pane neorex was run in.
-const startup_pane_id = 0;
-
 pub fn deinit(self: *Titles, gpa: Allocator) void {
     for (self.names.values()) |n| gpa.free(n);
     self.names.deinit(gpa);
@@ -66,7 +63,7 @@ pub fn forget(self: *Titles, gpa: Allocator, win: i64) void {
 /// to it, as `rex.Session.windowLabelLanding` reports. The window's label
 /// is then skipped, so our own old label isn't taken for one the user gave.
 pub fn readWindow(self: *Titles, gpa: Allocator, panes: *const Panes, w: std.json.Value, label_landing: bool) void {
-    const id = rex.Client.getStr(w, "window_id") orelse return;
+    const id = rex.json.getStr(w, "window_id") orelse return;
     if (id.len != 43) return;
     if (self.window) |*known| if (!std.mem.eql(u8, known, id)) {
         // our panes moved to another window: name that one afresh
@@ -75,8 +72,8 @@ pub fn readWindow(self: *Titles, gpa: Allocator, panes: *const Panes, w: std.jso
         self.window_label = null;
     };
     self.window = id[0..43].*;
-    if (!label_landing) self.readWindowLabel(rex.Client.getStr(w, "label") orelse "");
-    if (rex.Client.get(w, "layers")) |layers| if (layers == .array) for (layers.array.items) |layer| {
+    if (!label_landing) self.readWindowLabel(rex.json.getStr(w, "label") orelse "");
+    if (rex.json.get(w, "layers")) |layers| if (layers == .array) for (layers.array.items) |layer| {
         self.readLaunchLabel(gpa, panes, layer);
     };
 }
@@ -94,14 +91,14 @@ fn readWindowLabel(self: *Titles, label: []const u8) void {
 /// change it.
 fn readLaunchLabel(self: *Titles, gpa: Allocator, panes: *const Panes, layer: std.json.Value) void {
     if (self.launch_label_read) return;
-    const launch = panes.byId(startup_pane_id) orelse return;
+    const launch = panes.byId(Pane.startup_id) orelse return;
     const block: []const u8 = if (launch.rex_block) |*b| b else return;
-    const blocks = rex.Client.get(layer, "blocks") orelse return;
+    const blocks = rex.json.get(layer, "blocks") orelse return;
     if (blocks != .array) return;
     for (blocks.array.items) |b| {
-        if (!std.mem.eql(u8, rex.Client.getStr(b, "block_id") orelse "", block)) continue;
+        if (!std.mem.eql(u8, rex.json.getStr(b, "block_id") orelse "", block)) continue;
         self.launch_label_read = true;
-        if (rex.Client.getStr(b, "label")) |l| self.launch_label = gpa.dupe(u8, l) catch null;
+        if (rex.json.getStr(b, "label")) |l| self.launch_label = gpa.dupe(u8, l) catch null;
         return;
     }
 }
@@ -132,7 +129,7 @@ pub fn sync(self: *const Titles, gpa: Allocator, panes: *Panes) !void {
 /// so there's always a label to put back when we exit.
 pub fn pendingLabel(self: *const Titles, p: *const Pane) ?[]const u8 {
     if (p.labeled or p.layer != null or p.closing != null or p.rex_block == null) return null;
-    if (p.id == startup_pane_id and !self.launch_label_read) return null;
+    if (p.id == Pane.startup_id and !self.launch_label_read) return null;
     return p.label;
 }
 
@@ -160,7 +157,7 @@ pub fn markWindowLabeled(self: *Titles, gpa: Allocator, label: []const u8) !void
 
 /// The title that pane `p`'s terminal should show but doesn't yet, or null
 /// if there's none to write. `sync` picks it from the pane's window. The
-/// caller writes it with `writeTitle`, then sets `p.titled`. Floating panes
+/// caller writes it to the terminal, then sets `p.titled`. Floating panes
 /// and closing panes get no title.
 pub fn pendingTitle(p: *const Pane) ?[]const u8 {
     if (p.titled or p.layer != null or p.closing != null) return null;
@@ -177,7 +174,7 @@ pub const Restore = struct {
     /// before we changed it. An empty label gives back Rex's default.
     launch_label: ?struct { block: []const u8, label: []const u8 } = null,
     /// The launching pane's terminal still shows the title we gave it.
-    /// Clear it with `writeTitle(w, "")` before putting the terminal back.
+    /// Clear it with an empty title before putting the terminal back.
     /// The shell sets its own title again at its next prompt.
     clear_title: bool = false,
 };
@@ -188,20 +185,13 @@ pub const Restore = struct {
 /// `self` and `panes`, so use it before freeing either.
 pub fn toRestore(self: *const Titles, panes: *const Panes) Restore {
     var r: Restore = .{ .reset_window_label = self.window_label != null and !self.window_named };
-    const p = panes.byId(startup_pane_id) orelse return r;
+    const p = panes.byId(Pane.startup_id) orelse return r;
     if (p.closing == .rex_pane_closed) return r;
     if (p.labeled) if (p.rex_block) |*b| {
         r.launch_label = .{ .block = b, .label = self.launch_label orelse "" };
     };
     r.clear_title = p.titled;
     return r;
-}
-
-/// Writes the escape sequence (OSC 2) that sets a terminal's title to
-/// `title`. `title` must have no control characters. The Lua strips them
-/// from file names before sending them.
-pub fn writeTitle(w: *std.Io.Writer, title: []const u8) !void {
-    try w.print("\x1b]2;{s}\x1b\\", .{title});
 }
 
 /// Rex's default label for window `id`: `Window` and its last 8 characters.
@@ -220,20 +210,13 @@ test "Rex's default window label" {
     try testing.expect(!defaultWindowLabel(id, "Window "));
 }
 
-test "a terminal title is OSC 2" {
-    var buf: [64]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    try writeTitle(&w, "main.zig");
-    try testing.expectEqualStrings("\x1b]2;main.zig\x1b\\", w.buffered());
-}
-
 test "the launching pane is relabeled only once a view has shown its label" {
     const gpa = testing.allocator;
     var titles: Titles = .{};
     defer titles.deinit(gpa);
     var panes: Panes = .{};
     defer panes.deinit(gpa);
-    const p = try panes.add(gpa, .startup(try Pane.rexBlock("block:01a17fb6-c5b4-7d9c-8e1e-9fd2a65e8a50")));
+    const p = try panes.add(gpa, .startup(try rex.ids.block("block:01a17fb6-c5b4-7d9c-8e1e-9fd2a65e8a50")));
     p.neovim_window_handle = 1000;
     try titles.set(gpa, .{ .win = 1000, .name = "main.zig" });
     try titles.sync(gpa, &panes);

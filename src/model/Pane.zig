@@ -8,9 +8,10 @@ const FloatGroups = @import("screen").FloatGroups;
 
 const Pane = @This();
 
-/// Matches a helper's hello. 0 is the startup pane.
+/// The id the pane's helper sends in its hello. The pane `neorex` was run
+/// in has `startup_id`.
 id: u32,
-rex_block: ?RexBlock = null,
+rex_block: ?ids.Block = null,
 /// Null while a replacement window opens.
 neovim_window_handle: ?NeovimWindowHandle = null,
 /// The terminal's size in cells, as columns and rows. Null until the
@@ -37,18 +38,17 @@ labeled: bool = false,
 /// running program's title in its header, not the block's label.
 titled: bool = false,
 
+/// The id of the pane `neorex` was run in. `Panes` gives every other pane
+/// a higher id.
+pub const startup_id = 0;
+
 /// Never 0: Neovim's API reads 0 as the current window.
 pub const NeovimWindowHandle = i64;
-
-pub const RexBlock = ids.Block;
-pub const rexBlock = ids.block;
-pub const RexLayer = ids.Layer;
-pub const rexLayer = ids.layer;
 
 pub const Layer = struct {
     group: FloatGroups.Group,
     /// Rex's id for it, once made.
-    id: ?RexLayer = null,
+    id: ?ids.Layer = null,
     /// The refit request its floats wait on: not drawn until Neovim answers,
     /// by when it has redrawn them, so a size they don't fit never shows.
     fit: ?u32 = null,
@@ -88,13 +88,13 @@ pub fn fromGroup(id: u32, group: FloatGroups.Group) Pane {
 }
 
 /// e.g. Cmd+D. Not used yet.
-pub fn fromRexPane(id: u32, block: RexBlock) Pane {
+pub fn fromRexPane(id: u32, block: ids.Block) Pane {
     return .{ .id = id, .rex_block = block };
 }
 
 /// The pane `neorex` was run in. `block` is null without REX_BLOCK.
-pub fn startup(block: ?RexBlock) Pane {
-    return .{ .id = 0, .rex_block = block };
+pub fn startup(block: ?ids.Block) Pane {
+    return .{ .id = startup_id, .rex_block = block };
 }
 
 /// Whether the pane's helper has connected, so the pane has a terminal.
@@ -146,8 +146,7 @@ pub fn deinit(self: *Pane, gpa: std.mem.Allocator) void {
 }
 
 const testing = std.testing;
-const test_id = "block:01a17fb6-c5b4-7d9c-8e1e-9fd2a65e8a50";
-const test_block: RexBlock = test_id[0..42].*;
+const test_block: ids.Block = "block:01a17fb6-c5b4-7d9c-8e1e-9fd2a65e8a50".*;
 
 test "missing and drawable, for every mix of parts" {
     for (0..8) |bits| {
@@ -195,12 +194,4 @@ test "a closing pane isn't drawable, whatever the reason" {
         };
         try testing.expect(!pane.drawable());
     }
-}
-
-test "rexBlock takes 42-byte ids only" {
-    const block = try rexBlock(test_id);
-    try testing.expectEqualStrings(test_id, &block);
-    try testing.expectError(error.BadRexBlock, rexBlock(test_id[0..41]));
-    try testing.expectError(error.BadRexBlock, rexBlock(test_id ++ "0"));
-    try testing.expectError(error.BadRexBlock, rexBlock(""));
 }

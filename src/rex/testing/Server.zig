@@ -34,6 +34,7 @@ const net = std.Io.net;
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const Client = @import("../Client.zig");
+const json = @import("../json.zig");
 const WebSocket = @import("../WebSocket.zig");
 const ids = @import("../ids.zig");
 const Pty = @import("Pty.zig");
@@ -531,7 +532,7 @@ fn onMessage(s: *Server, text: []const u8) !void {
     const parsed = try std.json.parseFromSlice(Value, s.gpa, text, .{});
     defer parsed.deinit();
     const root = parsed.value;
-    const kind = Client.getStr(root, "type") orelse return error.BadMessage;
+    const kind = json.getStr(root, "type") orelse return error.BadMessage;
     if (std.mem.eql(u8, kind, "hello")) return s.send(.{
         .type = "welcome",
         .protocol = Client.protocol,
@@ -540,9 +541,9 @@ fn onMessage(s: *Server, text: []const u8) !void {
     });
     if (!std.mem.eql(u8, kind, "request")) return;
 
-    const id = Client.getStr(root, "id") orelse return error.BadMessage;
-    const method = Client.getStr(root, "method") orelse return error.BadMessage;
-    const payload = Client.get(root, "payload") orelse .null;
+    const id = json.getStr(root, "id") orelse return error.BadMessage;
+    const method = json.getStr(root, "method") orelse return error.BadMessage;
+    const payload = json.get(root, "payload") orelse .null;
     try s.record(method, payload);
     try s.answer(id, method, payload);
 }
@@ -600,25 +601,25 @@ fn answer(s: *Server, id: []const u8, method_name: []const u8, payload: Value) !
             try s.sendResult(id, .{ .block_ids = &[_][]const u8{&s.blocks.items[i].id}, .revision = s.revision });
         },
         .@"session.focus_block" => {
-            s.focused = s.blockById(Client.getStr(payload, "block_id")) orelse
+            s.focused = s.blockById(json.getStr(payload, "block_id")) orelse
                 return s.sendError(id, "not_found", "no such block", 404);
             try s.changed();
             try s.sendResult(id, .{ .revision = s.revision });
         },
         .@"block.close" => {
-            const i = s.blockById(Client.getStr(payload, "block_id")) orelse
+            const i = s.blockById(json.getStr(payload, "block_id")) orelse
                 return s.sendError(id, "not_found", "no such block", 404);
             try s.closeBlock(i);
             try s.sendResult(id, .{ .revision = s.revision });
         },
         .@"session.set_block_label" => {
-            const i = s.blockById(Client.getStr(payload, "block_id")) orelse
+            const i = s.blockById(json.getStr(payload, "block_id")) orelse
                 return s.sendError(id, "not_found", "no such block", 404);
-            try s.setBlockLabel(i, Client.getStr(payload, "label") orelse "");
+            try s.setBlockLabel(i, json.getStr(payload, "label") orelse "");
             try s.sendResult(id, .{ .revision = s.revision });
         },
         .@"session.set_window_label" => {
-            try s.setWindowLabel(Client.getStr(payload, "label") orelse "");
+            try s.setWindowLabel(json.getStr(payload, "label") orelse "");
             try s.sendResult(id, .{ .revision = s.revision });
         },
         .@"session.disown_block",
@@ -632,19 +633,19 @@ fn answer(s: *Server, id: []const u8, method_name: []const u8, payload: Value) !
 /// payload names as its anchor, and runs the payload's command in the new
 /// block. Returns the new block's index.
 fn newSplit(s: *Server, payload: Value) !usize {
-    const anchor = s.findNode(s.root, Client.getStr(payload, "anchor_id") orelse "") orelse return error.NoAnchor;
-    const direction = Client.getEnum(Direction, payload, "direction") orelse return error.NoDirection;
-    const before = std.mem.eql(u8, Client.getStr(payload, "side") orelse "after", "before");
-    const ratio = switch (Client.get(payload, "ratio") orelse .null) {
+    const anchor = s.findNode(s.root, json.getStr(payload, "anchor_id") orelse "") orelse return error.NoAnchor;
+    const direction = json.getEnum(Direction, payload, "direction") orelse return error.NoDirection;
+    const before = std.mem.eql(u8, json.getStr(payload, "side") orelse "after", "before");
+    const ratio = switch (json.get(payload, "ratio") orelse .null) {
         .float => |f| f,
         else => return error.BadRatio,
     };
-    const options = Client.get(Client.get(Client.get(payload, "layout"), "block"), "options");
-    const command = Client.get(options, "command") orelse return error.NoCommand;
+    const options = json.get(json.get(json.get(payload, "layout"), "block"), "options");
+    const command = json.get(options, "command") orelse return error.NoCommand;
     if (command != .array or command.array.items.len == 0) return error.NoCommand;
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(s.gpa);
-    for (command.array.items) |arg| try argv.append(s.gpa, Client.str(arg) orelse return error.NoCommand);
+    for (command.array.items) |arg| try argv.append(s.gpa, json.str(arg) orelse return error.NoCommand);
 
     // The split takes the anchor's place, with the anchor on one side and
     // the new block on the other.
@@ -951,7 +952,7 @@ fn runClientOrFail(url: []const u8, anchor: []const u8, out: *ClientRun) !void {
         .ratio = 0.5,
         .layout = .{ .block = .{ .options = .{ .command = &[_][]const u8{ "/bin/sh", "-c", "printf split; read line" } } } },
     }));
-    const block = Client.str(Client.get(split, "block_ids").?.array.items[0]).?;
+    const block = json.str(json.get(split, "block_ids").?.array.items[0]).?;
     out.split_block = block[0..42].*;
     const view = try answerTo(&c, try c.request(gpa, "session.view", .{ .session_id = session_id }));
     out.view = try std.json.Stringify.valueAlloc(gpa, view, .{});

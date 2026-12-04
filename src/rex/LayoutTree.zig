@@ -6,7 +6,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
-const Client = @import("Client.zig");
+const json = @import("json.zig");
 const ids = @import("ids.zig");
 const layout = @import("layout.zig");
 
@@ -67,12 +67,12 @@ pub fn deinit(self: *LayoutTree, gpa: Allocator) void {
 pub fn read(self: *LayoutTree, gpa: Allocator, window: Value) Allocator.Error!void {
     self.nodes.clearRetainingCapacity();
     self.root = null;
-    self.window_id = fixed(43, Client.getStr(window, "window_id"));
-    self.zoomed_block = fixed(42, Client.getStr(window, "zoomed_block_id"));
+    self.window_id = fixed(43, json.getStr(window, "window_id"));
+    self.zoomed_block = fixed(42, json.getStr(window, "zoomed_block_id"));
     self.layer_id = null;
     const layer = tiledLayer(window) orelse return;
-    self.layer_id = fixed(42, Client.getStr(layer, "layer_id"));
-    const top = Client.get(layer, "layout") orelse return;
+    self.layer_id = fixed(42, json.getStr(layer, "layer_id"));
+    const top = json.get(layer, "layout") orelse return;
     if (top == .null) return;
     self.root = self.add(gpa, top) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -85,10 +85,10 @@ pub fn read(self: *LayoutTree, gpa: Allocator, window: Value) Allocator.Error!vo
 
 /// The tiled layer: Rex lists it first, and names its kind.
 fn tiledLayer(window: Value) ?Value {
-    const layers = Client.get(window, "layers") orelse return null;
+    const layers = json.get(window, "layers") orelse return null;
     if (layers != .array) return null;
     for (layers.array.items) |l| {
-        if (std.mem.eql(u8, Client.getStr(l, "kind") orelse "", "tiled")) return l;
+        if (std.mem.eql(u8, json.getStr(l, "kind") orelse "", "tiled")) return l;
     }
     return null;
 }
@@ -101,7 +101,7 @@ fn add(self: *LayoutTree, gpa: Allocator, v: Value) (Allocator.Error || error{Ma
     try self.nodes.append(gpa, .{ .rect = rect, .kind = .{ .block = null } });
     const sp = v.object.get("split") orelse Value.null;
     if (sp == .null) {
-        self.nodes.items[at].kind = .{ .block = fixed(42, Client.str(v.object.get("block_id"))) };
+        self.nodes.items[at].kind = .{ .block = fixed(42, json.str(v.object.get("block_id"))) };
         return at;
     }
     if (sp != .object) return error.Malformed;
@@ -110,9 +110,9 @@ fn add(self: *LayoutTree, gpa: Allocator, v: Value) (Allocator.Error || error{Ma
     const after = try self.add(gpa, sp.object.get("after") orelse return error.Malformed);
     self.nodes.items[at].kind = .{
         .split = .{
-            .id = fixed(42, Client.str(sp.object.get("split_id"))),
+            .id = fixed(42, json.str(sp.object.get("split_id"))),
             // Rex: draw a direction you don't know as horizontal
-            .direction = Client.getEnum(Direction, sp, "direction") orelse .horizontal,
+            .direction = json.getEnum(Direction, sp, "direction") orelse .horizontal,
             .ratio = ratio,
             .before = before,
             .after = after,
@@ -293,8 +293,8 @@ const Mirror = struct {
     parsed: std.json.Parsed(Value),
     tree: LayoutTree = .{},
 
-    fn init(json: []const u8) !Mirror {
-        var m: Mirror = .{ .parsed = try std.json.parseFromSlice(Value, testing.allocator, json, .{}) };
+    fn init(text: []const u8) !Mirror {
+        var m: Mirror = .{ .parsed = try std.json.parseFromSlice(Value, testing.allocator, text, .{}) };
         errdefer m.parsed.deinit();
         try m.tree.read(testing.allocator, m.parsed.value);
         return m;
