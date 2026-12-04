@@ -18,35 +18,46 @@ const neorex_argv: []const []const u8 = &.{ test_options.neorex_exe, "--clean", 
 
 /// What an empty window's statusline shows. A pane draws its window only
 /// once the daemon has set Neovim up, so seeing this in a pane means the
-/// daemon is ready for keys. Keys typed earlier can reach a window before
-/// the daemon has matched it to its pane.
+/// daemon is ready.
 const empty_window = "[No Name]";
 
 test "a split opens a Rex pane beside its window, and closing the window closes the pane" {
+    const cases = [_]struct {
+        name: []const u8,
+        /// What the first pane shows before the split is typed.
+        typed_after: []const u8,
+    }{
+        .{ .name = "typed once the window is drawn", .typed_after = empty_window },
+        // The daemon has taken the terminal, but hasn't set Neovim up yet.
+        .{ .name = "typed as soon as neorex takes the terminal", .typed_after = modes.editor_on },
+    };
     try requireNvim();
-    var server: Server = try .init(testing.allocator, testing.io, testing.environ);
-    defer server.deinit();
-    errdefer printDiagnostics(&server);
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.name});
+        var server: Server = try .init(testing.allocator, testing.io, testing.environ);
+        defer server.deinit();
+        errdefer printDiagnostics(&server);
 
-    const first = try server.openWindow(neorex_argv);
-    try server.waitForOutput(first, empty_window);
+        const first = try server.openWindow(neorex_argv);
+        try server.waitForOutput(first, c.typed_after);
 
-    try server.typeInto(first, ":vsplit\r");
-    const split = try server.waitForRequest("session.new_split");
-    try expectContains(split.payload, &server.blocks.items[first].id);
-    try expectContains(split.payload, "\"direction\":\"horizontal\"");
-    // The server started the new pane's command when it made the block,
-    // and the daemon draws the new window there.
-    const second = server.blocks.items.len - 1;
-    try server.waitForOutput(second, empty_window);
+        try server.typeInto(first, ":vsplit\r");
+        const split = try server.waitForRequest("session.new_split");
+        try expectContains(split.payload, &server.blocks.items[first].id);
+        try expectContains(split.payload, "\"direction\":\"horizontal\"");
+        // The server started the new pane's command when it made the block,
+        // and the daemon draws the new window there.
+        const second = server.blocks.items.len - 1;
+        try server.waitForOutput(second, empty_window);
 
-    try server.typeInto(second, ":close\r");
-    const close = try server.waitForRequest("block.close");
-    try expectContains(close.payload, &server.blocks.items[second].id);
-    try server.waitForExit(second);
-    // The daemon put the terminal back as it found it before it hung up.
-    try testing.expect(server.blocks.items[second].wrote(modes.editor_off));
-    try testing.expect(!server.blocks.items[first].exited);
+        try server.typeInto(second, ":close\r");
+        const close = try server.waitForRequest("block.close");
+        try expectContains(close.payload, &server.blocks.items[second].id);
+        try server.waitForExit(second);
+        // The daemon put the terminal back as it found it before it hung up.
+        try testing.expect(server.blocks.items[second].wrote(modes.editor_off));
+        try testing.expect(!server.blocks.items[first].exited);
+    }
 }
 
 test "the daemon ends cleanly and leaves no files behind" {
