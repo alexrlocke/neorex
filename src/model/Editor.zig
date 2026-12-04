@@ -63,21 +63,15 @@ pub fn enteredFloats(self: *const Editor) []const i64 {
 /// and the pane's share of the window. A resize to the same size is never
 /// asked for, because every resize redraws the whole screen.
 pub fn pendingSize(self: *const Editor, p: *const Pane) ?[2]u32 {
-    const size = editorSize(p) orelse return null;
-    if (std.mem.eql(u32, &size, &self.size)) return null;
-    return size;
-}
-
-/// The Rex window's size in cells, judged from pane `p`'s share of it.
-/// Before Rex has shown where the pane sits, it's the pane's own size.
-fn editorSize(p: *const Pane) ?[2]u32 {
     const cols, const rows = p.terminal_size orelse return null;
-    const r = p.rect orelse return .{ cols, rows };
-    if (r[2] <= 0 or r[3] <= 0) return .{ cols, rows };
-    return .{
+    // Before Rex has shown where the pane sits, the pane's own size.
+    const r = p.rect orelse [4]f64{ 0, 0, 1, 1 };
+    const size: [2]u32 = if (r[2] <= 0 or r[3] <= 0) .{ cols, rows } else .{
         @max(cols, @as(u32, @intFromFloat(@round(@as(f64, @floatFromInt(cols)) / r[2])))),
         @max(rows, @as(u32, @intFromFloat(@round(@as(f64, @floatFromInt(rows)) / r[3])))),
     };
+    if (std.mem.eql(u32, &size, &self.size)) return null;
+    return size;
 }
 
 test "entered floats are kept once, and the oldest drop off" {

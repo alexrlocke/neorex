@@ -87,11 +87,6 @@ pub fn fromGroup(id: u32, group: FloatGroups.Group) Pane {
     return .{ .id = id, .layer = .{ .group = group } };
 }
 
-/// e.g. Cmd+D. Not used yet.
-pub fn fromRexPane(id: u32, block: ids.Block) Pane {
-    return .{ .id = id, .rex_block = block };
-}
-
 /// The pane `neorex` was run in. `block` is null without REX_BLOCK.
 pub fn startup(block: ?ids.Block) Pane {
     return .{ .id = startup_id, .rex_block = block };
@@ -111,13 +106,6 @@ pub fn windowSize(self: Pane, cmd_rows: u32) [2]u32 {
     return .{ @max(size[0], 1), @max(size[1] -| cmd_rows, 1) };
 }
 
-/// Needs no Rex block: drawing only uses the terminal.
-pub fn drawable(self: Pane) bool {
-    return self.neovim_window_handle != null and
-        self.connected() and
-        self.closing == null;
-}
-
 /// A floating pane ready to draw its floats.
 pub fn layerShown(self: Pane) bool {
     const l = self.layer orelse return false;
@@ -129,16 +117,6 @@ pub fn layerHides(self: Pane) bool {
     return self.layer != null and self.closing == null;
 }
 
-pub const Part = enum { rex_block, terminal, neovim_window };
-
-pub fn missing(self: Pane) std.EnumSet(Part) {
-    return .init(.{
-        .rex_block = self.rex_block == null,
-        .terminal = !self.connected(),
-        .neovim_window = self.neovim_window_handle == null,
-    });
-}
-
 /// Frees the pane's label.
 pub fn deinit(self: *Pane, gpa: std.mem.Allocator) void {
     if (self.label) |l| gpa.free(l);
@@ -146,30 +124,6 @@ pub fn deinit(self: *Pane, gpa: std.mem.Allocator) void {
 }
 
 const testing = std.testing;
-const test_block: ids.Block = "block:01a17fb6-c5b4-7d9c-8e1e-9fd2a65e8a50".*;
-
-test "missing and drawable, for every mix of parts" {
-    for (0..8) |bits| {
-        const has_block = (bits & 1) != 0;
-        const has_terminal = (bits & 2) != 0;
-        const has_window = (bits & 4) != 0;
-        const pane: Pane = .{
-            .id = 1,
-            .rex_block = if (has_block) test_block else null,
-            .terminal_size = if (has_terminal) .{ 80, 24 } else null,
-            .neovim_window_handle = if (has_window) 1000 else null,
-        };
-
-        var want: std.EnumSet(Part) = .empty;
-        if (!has_block) want.insert(.rex_block);
-        if (!has_terminal) want.insert(.terminal);
-        if (!has_window) want.insert(.neovim_window);
-        try testing.expect(pane.missing().eql(want));
-
-        // the block doesn't matter
-        try testing.expectEqual(has_terminal and has_window, pane.drawable());
-    }
-}
 
 test "a pane's window is its terminal less the command line, and never empty" {
     var p: Pane = .{ .id = 1, .terminal_size = .{ 80, 24 } };
@@ -181,17 +135,4 @@ test "a pane's window is its terminal less the command line, and never empty" {
     // no terminal yet
     p.terminal_size = null;
     try testing.expectEqual([2]u32{ 1, 1 }, p.windowSize(1));
-}
-
-test "a closing pane isn't drawable, whatever the reason" {
-    for (std.enums.values(Close)) |reason| {
-        const pane: Pane = .{
-            .id = 1,
-            .rex_block = test_block,
-            .terminal_size = .{ 80, 24 },
-            .neovim_window_handle = 1000,
-            .closing = reason,
-        };
-        try testing.expect(!pane.drawable());
-    }
 }

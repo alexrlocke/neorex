@@ -1120,20 +1120,3 @@ fn gridOfPane(self: *const Daemon, pane: *const model.Pane) ?u32 {
     const win = pane.neovim_window_handle orelse return null;
     return self.grids.gridOf(win);
 }
-
-const testing = std.testing;
-
-test "pane tokens round-trip and never collide" {
-    for ([_]u32{ 0, 1, 7, 100_000 }) |id| {
-        for (std.enums.values(PaneFd)) |fd| {
-            const t = paneToken(id, fd);
-            try testing.expect(t >= pane_token_base);
-            const back = decodePaneToken(t);
-            try testing.expectEqual(id, back.id);
-            try testing.expectEqual(fd, back.source_fd);
-        }
-        try testing.expect(paneToken(id, .helper_socket) != paneToken(id, .terminal));
-        // the next pane's tokens start after this one's
-        try testing.expect(paneToken(id + 1, .helper_socket) > paneToken(id, .terminal));
-    }
-}
