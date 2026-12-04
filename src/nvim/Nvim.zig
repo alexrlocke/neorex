@@ -171,7 +171,12 @@ pub fn readFd(self: *const Nvim) std.posix.fd_t {
 /// Neovim has exited. Invalidates messages from `next`.
 pub fn read(self: *Nvim, gpa: Allocator) !bool {
     var buf: [64 * 1024]u8 = undefined;
-    const n = try std.posix.read(self.readFd(), &buf);
+    const n = std.posix.read(self.readFd(), &buf) catch |err| switch (err) {
+        // Neovim closed its socket with our last writes still unread, as
+        // it can when it quits.
+        error.ConnectionResetByPeer => return false,
+        else => return err,
+    };
     if (n == 0) return false;
     try self.framer.feed(gpa, buf[0..n]);
     return true;
