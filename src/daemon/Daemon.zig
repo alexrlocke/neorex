@@ -45,6 +45,10 @@ rex_session: rex.Session,
 nvim_client: *nvim.Nvim,
 /// What we know about Neovim, such as its current window and the UI's size.
 editor: model.Editor = .{},
+/// What was typed into the launching pane before Neovim was set up. It's
+/// held back until then, since keys such as `:vsplit` would change
+/// Neovim's windows before the daemon has matched them to panes.
+early_input: std.ArrayList(u8) = .empty,
 changes: model.WindowChanges = .{},
 titles: model.Titles = .{},
 /// Rex's tiled layout of the window holding our panes, as its last view had it.
@@ -117,6 +121,7 @@ pub fn deinit(self: *Daemon) void {
     };
     self.surfaces.deinit(self.gpa);
     self.panes.deinit(self.gpa);
+    self.early_input.deinit(self.gpa);
     self.grids.deinit(self.gpa);
     self.changes.deinit(self.gpa);
     self.rex_layout.deinit(self.gpa);
@@ -356,6 +361,13 @@ fn onInput(self: *Daemon, pane: *model.Pane) !void {
     if (n == 0) return self.paneGone(pane);
 
     const bytes = buf[0..n];
+    if (!self.editor.ready) return self.early_input.appendSlice(self.gpa, bytes);
+    try self.feed(pane, bytes);
+}
+
+/// Sends `bytes`, typed into `pane`, to Neovim.
+fn feed(self: *Daemon, pane: *model.Pane, bytes: []const u8) !void {
+    const surface = self.surfaces.get(pane.id).?;
     if (self.typedIntoUnfocusedPane(pane, bytes)) {
         try self.makeCurrent(pane);
         try self.rex_session.focus(pane.rex_block);
@@ -506,6 +518,11 @@ fn onNvim(self: *Daemon) !void {
                 self.editor.ready = true;
                 try self.reconcile();
                 try self.draw();
+                // Only the launching pane existed before setup.
+                if (self.early_input.items.len > 0) if (self.panes.byId(model.Pane.startup_id)) |launch| {
+                    try self.feed(launch, self.early_input.items);
+                };
+                self.early_input.clearAndFree(self.gpa);
             }
         },
     };
