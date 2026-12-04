@@ -16,17 +16,17 @@ master: std.posix.fd_t,
 /// The program's process id.
 pid: std.posix.pid_t,
 
-/// The C functions for opening a pseudo-terminal, which `std.c` lacks.
+/// The C functions used here as C declares them. `std.c` lacks `openpty`,
+/// and its `ioctl` takes the request as a `c_int`, which macOS reads as an
+/// `unsigned long`.
 const pt = struct {
-    extern "c" fn posix_openpt(flags: c_int) c_int;
-    extern "c" fn grantpt(fd: c_int) c_int;
-    extern "c" fn unlockpt(fd: c_int) c_int;
-    extern "c" fn ptsname(fd: c_int) ?[*:0]const u8;
+    extern "c" fn openpty(master: *c_int, slave: *c_int, name: ?[*]u8, termios: ?*const anyopaque, size: *const std.posix.winsize) c_int;
+    extern "c" fn ioctl(fd: c_int, request: c_ulong, ...) c_int;
 };
 
 // `std.c.T` lacks these on macOS. The values are from its `sys/ttycom.h`.
-const TIOCSCTTY: c_int = if (builtin.os.tag.isDarwin()) 0x20007461 else c.T.IOCSCTTY;
-const TIOCSWINSZ: c_int = if (builtin.os.tag.isDarwin()) @bitCast(@as(u32, 0x80087467)) else c.T.IOCSWINSZ;
+const TIOCSCTTY: c_ulong = if (builtin.os.tag.isDarwin()) 0x20007461 else c.T.IOCSCTTY;
+const TIOCSWINSZ: c_ulong = if (builtin.os.tag.isDarwin()) 0x80087467 else c.T.IOCSWINSZ;
 
 /// Runs `argv` in a new terminal `cols` columns wide and `rows` rows high,
 /// with the environment `envp`. `argv[0]` must be a path, since `PATH`
@@ -46,31 +46,30 @@ pub fn spawn(
     const argv_z = try arena.allocSentinel(?[*:0]const u8, argv.len, null);
     for (argv, argv_z) |arg, *z| z.* = try arena.dupeSentinel(u8, arg, 0);
 
-    const master = pt.posix_openpt(@bitCast(c.O{ .ACCMODE = .RDWR, .NOCTTY = true }));
-    if (master < 0) return error.NoPty;
+    var master: c_int = undefined;
+    var slave: c_int = undefined;
+    const size: std.posix.winsize = .{ .col = cols, .row = rows, .xpixel = 0, .ypixel = 0 };
+    if (pt.openpty(&master, &slave, null, null, &size) != 0) return error.NoPty;
     errdefer _ = c.close(master);
-    // Kept out of every program this process starts, so this process is
-    // the only one holding it, and closing it hangs up the terminal.
+    // Both ends are kept out of every program this process starts. Only
+    // this process holds the master, so closing it hangs up the terminal,
+    // and only the block's program holds the slave, so its exit drains it.
     _ = c.fcntl(master, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
-    if (pt.grantpt(master) != 0 or pt.unlockpt(master) != 0) return error.NoPty;
-    const name = try arena.dupeSentinel(u8, std.mem.span(pt.ptsname(master) orelse return error.NoPty), 0);
-    try setSize(master, cols, rows);
+    _ = c.fcntl(slave, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+    defer _ = c.close(slave);
 
     const pid = c.fork();
     if (pid < 0) return error.ForkFailed;
-    if (pid == 0) runChild(name, argv_z, envp);
+    if (pid == 0) runChild(slave, argv_z, envp);
     return .{ .master = master, .pid = pid };
 }
 
-/// The child's half of `spawn`: makes the terminal at `name` its own, with
-/// it as stdin, stdout and stderr, then runs the program. Never returns.
-fn runChild(name: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) noreturn {
-    // A new session, which the terminal opened next becomes the
-    // controlling terminal of.
+/// The child's half of `spawn`: makes the terminal's end `slave` its own,
+/// as stdin, stdout and stderr, then runs the program. Never returns.
+fn runChild(slave: c_int, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) noreturn {
+    // A new session, so the terminal can become its controlling terminal.
     _ = c.setsid();
-    const slave = c.open(name, .{ .ACCMODE = .RDWR });
-    if (slave < 0) c._exit(127);
-    _ = c.ioctl(slave, TIOCSCTTY, @as(c_int, 0));
+    _ = pt.ioctl(slave, TIOCSCTTY, @as(c_int, 0));
     for (0..3) |fd| _ = c.dup2(slave, @intCast(fd));
     // Only the terminal is passed on. The test's sockets and the other
     // blocks' terminals stay behind.
@@ -82,5 +81,5 @@ fn runChild(name: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:nu
 /// Resizes the terminal whose end is `master`. The program gets SIGWINCH.
 pub fn setSize(master: std.posix.fd_t, cols: u16, rows: u16) !void {
     const ws: std.posix.winsize = .{ .col = cols, .row = rows, .xpixel = 0, .ypixel = 0 };
-    if (c.ioctl(master, TIOCSWINSZ, &ws) != 0) return error.SetSizeFailed;
+    if (pt.ioctl(master, TIOCSWINSZ, &ws) != 0) return error.SetSizeFailed;
 }
