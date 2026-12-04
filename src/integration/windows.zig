@@ -8,6 +8,7 @@ const Grid = @import("screen").Grid;
 const nvim = @import("nvim");
 
 const msgpack = @import("msgpack");
+const lua_notes = @import("lua_notes");
 
 const Harness = @import("../testing/NvimHarness.zig");
 const testing_nvim = @import("../testing/nvim.zig");
@@ -39,7 +40,7 @@ test "windows become external; the anchor stays hidden" {
     }.f));
     const split = h.lastCurrent();
     try testing.expect(split != first and split != anchor);
-    try testing.expectEqual(nvim.windows.Note{ .split = .{ .win = split, .side_by_side = false, .before = true, .from = first } }, h.splitNote(split).?);
+    try testing.expectEqual(lua_notes.Note{ .split = .{ .win = split, .side_by_side = false, .before = true, .from = first } }, h.splitNote(split).?);
     try nvim.windows.adopt(&h.nvim_client, split, 20, 9);
     // the anchor never becomes external
     try nvim.windows.adopt(&h.nvim_client, anchor, 20, 9);
@@ -72,7 +73,7 @@ test "windows become external; the anchor stays hidden" {
         }
     }.f));
     const vsplit = h.lastCurrent();
-    try testing.expectEqual(nvim.windows.Note{ .split = .{ .win = vsplit, .side_by_side = true, .before = false, .from = split } }, h.splitNote(vsplit).?);
+    try testing.expectEqual(lua_notes.Note{ .split = .{ .win = vsplit, .side_by_side = true, .before = false, .from = split } }, h.splitNote(vsplit).?);
     try nvim.windows.close(&h.nvim_client, vsplit);
     try h.nvim_client.flush();
     h.gone = vsplit;
@@ -110,7 +111,7 @@ test "windows become external; the anchor stays hidden" {
             return cur != 0 and cur != x.want and x.kind(cur) == .external and x.kind(x.want) == null;
         }
     }.f));
-    try testing.expectEqual(nvim.windows.Note{ .reopen = first }, h.notes.items[0]);
+    try testing.expectEqual(lua_notes.Note{ .reopen = first }, h.notes.items[0]);
 
     // :q on the last window quits
     try h.input(":q<CR>");
@@ -180,7 +181,7 @@ test "a window Neovim resizes itself snaps back to its pane's size" {
     try testing.expectEqual(cols, gridWidth(&h, win));
 }
 
-fn resizeOf(h: *const Harness, win: i64) ?nvim.windows.Resize {
+fn resizeOf(h: *const Harness, win: i64) ?lua_notes.Resize {
     for (h.notes.items) |n| if (n == .resize and n.resize.win == win) return n.resize;
     return null;
 }
@@ -211,7 +212,7 @@ test "a window Neovim resizes asks for its pane to be resized" {
             return resizeOf(x, x.want) != null;
         }
     }.f));
-    try testing.expectEqual(nvim.windows.Resize{ .win = win, .cols = 30 - cols, .rows = 0 }, resizeOf(&h, win).?);
+    try testing.expectEqual(lua_notes.Resize{ .win = win, .cols = 30 - cols, .rows = 0 }, resizeOf(&h, win).?);
     try testing.expectEqual(@as(u32, @intCast(cols)), gridWidth(&h, win));
 
     // shorter, as a plugin setting its height would
@@ -223,7 +224,7 @@ test "a window Neovim resizes asks for its pane to be resized" {
         }
     }.f));
     // the grid has the statusline too; the text had a row less
-    try testing.expectEqual(nvim.windows.Resize{ .win = win, .cols = 0, .rows = 3 - (rows - 1) }, resizeOf(&h, win).?);
+    try testing.expectEqual(lua_notes.Resize{ .win = win, .cols = 0, .rows = 3 - (rows - 1) }, resizeOf(&h, win).?);
 
     // our own resize, and <C-w>_ / <C-w>| (Rex zooms instead), ask for nothing
     try luaThenSettle(&h, "", "200");
@@ -235,7 +236,7 @@ test "a window Neovim resizes asks for its pane to be resized" {
             return lastCmdheight(x) == 99;
         }
     }.f));
-    try testing.expectEqual(@as(?nvim.windows.Resize, null), resizeOf(&h, win));
+    try testing.expectEqual(@as(?lua_notes.Resize, null), resizeOf(&h, win));
     try testing.expectEqual(@as(u32, 20), gridWidth(&h, win));
 }
 

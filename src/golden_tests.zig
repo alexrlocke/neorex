@@ -10,6 +10,7 @@ const render = @import("screen").render;
 const nvim = @import("nvim");
 
 const msgpack = @import("msgpack");
+const lua_notes = @import("lua_notes");
 const testing_nvim = @import("testing/nvim.zig");
 
 const testing = std.testing;
@@ -440,7 +441,7 @@ const Multi = struct {
                     var params = n.params;
                     if (std.mem.eql(u8, n.method, "redraw")) {
                         if (try m.gs.applyRedraw(gpa, &params)) try m.flushed();
-                    } else if (try nvim.windows.parseNote(n.method, &params)) |note| switch (note) {
+                    } else if (try lua_notes.parseNote(n.method, &params)) |note| switch (note) {
                         .current => |w| m.current = w,
                         .reopen, .split, .fixed, .resize, .float, .entered, .title, .cmdheight => {},
                     };
@@ -453,10 +454,10 @@ const Multi = struct {
                     var result = r.result;
                     if (r.id == m.chan_req) {
                         const v = m.panes[0].view;
-                        m.setup_req = try nvim.windows.setup(&m.nvim_client, try nvim.windows.parseChannel(&result), v.cols, v.rows - 1);
+                        m.setup_req = try nvim.windows.setup(&m.nvim_client, try lua_notes.parseChannel(&result), v.cols, v.rows - 1);
                         try m.nvim_client.flush();
                     } else if (r.id == m.setup_req) {
-                        const wins = try nvim.windows.parseSetup(&result);
+                        const wins = try lua_notes.parseSetup(&result);
                         m.panes[0].win = wins[0];
                         m.anchor = wins[1];
                     }

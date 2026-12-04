@@ -12,11 +12,11 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const windows = @import("nvim").windows;
 const Pane = @import("Pane.zig");
 const Panes = @import("Panes.zig");
 
 const rex = @import("rex");
+const lua_notes = @import("lua_notes");
 
 const Titles = @This();
 
@@ -47,7 +47,7 @@ pub fn deinit(self: *Titles, gpa: Allocator) void {
 }
 
 /// Window `t.win` shows a file named `t.name`.
-pub fn set(self: *Titles, gpa: Allocator, t: windows.Title) !void {
+pub fn set(self: *Titles, gpa: Allocator, t: lua_notes.Title) !void {
     const name = try gpa.dupe(u8, t.name);
     if (try self.names.fetchPut(gpa, t.win, name)) |old| gpa.free(old.value);
 }

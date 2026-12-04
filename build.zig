@@ -34,6 +34,14 @@ pub fn build(b: *std.Build) void {
     });
     screen_mod.addImport("msgpack", msgpack_mod);
 
+    // what windows.lua tells the daemon, as plain data
+    const lua_notes_mod = b.createModule(.{
+        .root_source_file = b.path("src/lua_notes/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    lua_notes_mod.addImport("msgpack", msgpack_mod);
+
     const nvim_mod = b.createModule(.{
         .root_source_file = b.path("src/nvim/main.zig"),
         .target = target,
@@ -51,7 +59,7 @@ pub fn build(b: *std.Build) void {
     });
     model_mod.addImport("rex", rex_mod);
     model_mod.addImport("screen", screen_mod);
-    model_mod.addImport("nvim", nvim_mod);
+    model_mod.addImport("lua_notes", lua_notes_mod);
 
     const exe = b.addExecutable(.{
         .name = "neorex",
@@ -70,6 +78,7 @@ pub fn build(b: *std.Build) void {
     exe.root_module.addImport("msgpack", msgpack_mod);
     exe.root_module.addImport("screen", screen_mod);
     exe.root_module.addImport("nvim", nvim_mod);
+    exe.root_module.addImport("lua_notes", lua_notes_mod);
     exe.root_module.addImport("model", model_mod);
 
     b.installArtifact(exe);
@@ -115,6 +124,7 @@ pub fn build(b: *std.Build) void {
         .{ "term", term_mod },
         .{ "msgpack", msgpack_mod },
         .{ "screen", screen_mod },
+        .{ "lua_notes", lua_notes_mod },
         .{ "nvim", nvim_mod },
         .{ "model", model_mod },
     }) |unit| {
@@ -150,6 +160,7 @@ pub fn build(b: *std.Build) void {
     integration_mod.addImport("msgpack", msgpack_mod);
     integration_mod.addImport("screen", screen_mod);
     integration_mod.addImport("nvim", nvim_mod);
+    integration_mod.addImport("lua_notes", lua_notes_mod);
     integration_mod.addImport("rex", rex_mod);
     integration_mod.addImport("term", term_mod);
     integration_mod.addOptions("test_options", integration_options);
@@ -190,6 +201,7 @@ pub fn build(b: *std.Build) void {
     golden_mod.addImport("msgpack", msgpack_mod);
     golden_mod.addImport("screen", screen_mod);
     golden_mod.addImport("nvim", nvim_mod);
+    golden_mod.addImport("lua_notes", lua_notes_mod);
     golden_mod.addOptions("test_options", test_options);
     const golden_tests = b.addTest(.{
         .name = "test-golden",

@@ -24,6 +24,7 @@ const msgpack = @import("msgpack");
 const screen = @import("screen");
 const nvim = @import("nvim");
 const model = @import("model");
+const lua_notes = @import("lua_notes");
 
 const Daemon = @This();
 
@@ -468,7 +469,7 @@ fn onNvim(self: *Daemon) !void {
                 }
             } else if (std.mem.eql(u8, n.method, nvim.Options.method)) {
                 try self.onOptions(&params);
-            } else if (try nvim.windows.parseNote(n.method, &params)) |note| switch (note) {
+            } else if (try lua_notes.parseNote(n.method, &params)) |note| switch (note) {
                 .current => |win| try self.onCurrent(win),
                 .float => |win| try self.onCurrentFloat(win),
                 .entered => |win| try self.onEnteredFloat(win),
@@ -497,10 +498,10 @@ fn onNvim(self: *Daemon) !void {
                 std.debug.print("neovim error: {s}\n", .{e});
             } else if (r.id == self.editor.channel_req) {
                 const size = self.panes.byId(model.Pane.startup_id).?.windowSize(self.editor.cmd_rows);
-                self.editor.setup_req = try nvim.windows.setup(self.nvim_client, try nvim.windows.parseChannel(&result), size[0], size[1]);
+                self.editor.setup_req = try nvim.windows.setup(self.nvim_client, try lua_notes.parseChannel(&result), size[0], size[1]);
                 try self.nvim_client.flush();
             } else if (r.id == self.editor.setup_req) {
-                const wins = try nvim.windows.parseSetup(&result);
+                const wins = try lua_notes.parseSetup(&result);
                 if (self.panes.byId(model.Pane.startup_id)) |launch| launch.neovim_window_handle = wins[0];
                 self.editor.ready = true;
                 try self.reconcile();
@@ -567,7 +568,7 @@ fn warn(nvim_client: *nvim.Nvim, lines: []const u8) !void {
 /// Neovim resized a window and put it back: move its pane's borders in Rex
 /// instead, one `resize_pane` for each way it changed. The new size comes
 /// back like any other, as Rex resizing the pane.
-fn onResize(self: *Daemon, rz: nvim.windows.Resize) !void {
+fn onResize(self: *Daemon, rz: lua_notes.Resize) !void {
     const p = self.panes.byWin(rz.win) orelse return;
     if (p.layer != null) return;
     const block = p.rex_block orelse return;
@@ -679,7 +680,7 @@ fn newWindowSize(self: *const Daemon, win: i64) [2]u32 {
 /// Where fixed-size window `sp` opens: beside the smallest part of Rex's layout that
 /// holds all our tiled panes, like Neovim's :topleft at the editor's edge.
 /// Null for an ordinary split, or before Rex has shown us a layout.
-fn fixedPlace(self: *const Daemon, sp: nvim.windows.Split) ?struct { anchor: [42]u8, fit: model.sizing.Fixed } {
+fn fixedPlace(self: *const Daemon, sp: lua_notes.Split) ?struct { anchor: [42]u8, fit: model.sizing.Fixed } {
     if (sp.fixed_cells == 0) return null;
     const window = self.editor.size;
     const edge = self.rex_layout.edgeAround(OurTiledBlocks{ .panes = &self.panes }) orelse return null;
@@ -702,7 +703,7 @@ const OurTiledBlocks = struct {
 };
 
 /// The pane a new window splits: its origin's, else the focused one.
-fn splitFrom(self: *const Daemon, sp: nvim.windows.Split) ?*model.Pane {
+fn splitFrom(self: *const Daemon, sp: lua_notes.Split) ?*model.Pane {
     if (sp.from != 0) if (self.panes.byWin(sp.from)) |p| return p;
     return self.focusedPane();
 }
