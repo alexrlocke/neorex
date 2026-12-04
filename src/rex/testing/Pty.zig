@@ -5,6 +5,7 @@
 //! the terminal is resized and SIGHUP when it's hung up.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const c = std.c;
 
 const Pty = @This();
@@ -22,6 +23,10 @@ const pt = struct {
     extern "c" fn unlockpt(fd: c_int) c_int;
     extern "c" fn ptsname(fd: c_int) ?[*:0]const u8;
 };
+
+// `std.c.T` lacks these on macOS. The values are from its `sys/ttycom.h`.
+const TIOCSCTTY: c_int = if (builtin.os.tag.isDarwin()) 0x20007461 else c.T.IOCSCTTY;
+const TIOCSWINSZ: c_int = if (builtin.os.tag.isDarwin()) @bitCast(@as(u32, 0x80087467)) else c.T.IOCSWINSZ;
 
 /// Runs `argv` in a new terminal `cols` columns wide and `rows` rows high,
 /// with the environment `envp`. `argv[0]` must be a path, since `PATH`
@@ -65,7 +70,7 @@ fn runChild(name: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:nu
     _ = c.setsid();
     const slave = c.open(name, .{ .ACCMODE = .RDWR });
     if (slave < 0) c._exit(127);
-    _ = c.ioctl(slave, c.T.IOCSCTTY, @as(c_int, 0));
+    _ = c.ioctl(slave, TIOCSCTTY, @as(c_int, 0));
     for (0..3) |fd| _ = c.dup2(slave, @intCast(fd));
     // Only the terminal is passed on. The test's sockets and the other
     // blocks' terminals stay behind.
@@ -77,5 +82,5 @@ fn runChild(name: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:nu
 /// Resizes the terminal whose end is `master`. The program gets SIGWINCH.
 pub fn setSize(master: std.posix.fd_t, cols: u16, rows: u16) !void {
     const ws: std.posix.winsize = .{ .col = cols, .row = rows, .xpixel = 0, .ypixel = 0 };
-    if (c.ioctl(master, c.T.IOCSWINSZ, &ws) != 0) return error.SetSizeFailed;
+    if (c.ioctl(master, TIOCSWINSZ, &ws) != 0) return error.SetSizeFailed;
 }
