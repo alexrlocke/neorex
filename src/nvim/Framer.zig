@@ -183,3 +183,92 @@ test "errors" {
     try g.feed(gpa, &deep);
     try std.testing.expectError(error.TooDeep, g.next());
 }
+
+// A fuzz test. `zig build test:nvim -Doptimize=ReleaseSafe --fuzz` runs it
+// (Debug builds on x86_64 have no coverage to guide it) on inputs the fuzzer
+// makes up, keeping the ones that reach new code, until one fails. Plain
+// `zig build test` runs it once on each seed below.
+test "fuzz: framing doesn't depend on how the stream is split" {
+    try std.testing.fuzz({}, splitsDontMatter, .{
+        .corpus = comptime &.{
+            seed("\x93\x01\x91\xa2hi\xc0\x05\x90\x80"), // [1, ["hi"], nil], 5, [], {}
+            seed("\x81\x01\x92\x02\x03\x04"), // {1: [2, 3]}, 4
+            seed("\x92\xc4\x03abc\xd9\x05hello"), // [bin "abc", str8 "hello"]
+            seed("\x92\xd4\x01\x07\xcd\x01\x00"), // [fixext1, uint16]
+            seed("\x05\xc1\x05"), // 5, then an invalid byte
+            seed(&@as([40]u8, @splat(0x91))), // too deep
+            // a map32 owing 2^31 pairs, whose 2^32 values don't fit in a u32
+            // (the reason `messageEnd` widens before doubling)
+            seed("\xdf\x80\x00\x00\x00"),
+        },
+    });
+}
+
+/// The test the fuzzer runs on each input. `smith` turns the fuzzer's input
+/// into values: here a byte stream, then where to split it.
+fn splitsDontMatter(_: void, smith: *std.testing.Smith) !void {
+    const gpa = std.testing.allocator;
+    var buf: [4096]u8 = undefined;
+    const stream = buf[0..smith.slice(&buf)];
+
+    var whole: Framing = .{};
+    defer whole.lens.deinit(gpa);
+    try frame(gpa, stream, &whole, null);
+
+    var chunked: Framing = .{};
+    defer chunked.lens.deinit(gpa);
+    try frame(gpa, stream, &chunked, smith);
+
+    // the properties: the same messages, and the same error if any
+    try std.testing.expectEqualSlices(usize, whole.lens.items, chunked.lens.items);
+    try std.testing.expectEqual(whole.err, chunked.err);
+}
+
+/// How a stream was framed: each message's length, then what stopped it.
+const Framing = struct {
+    lens: std.ArrayList(usize) = .empty,
+    /// The error from `next`, or null if the stream ran out.
+    err: ?anyerror = null,
+};
+
+/// Feeds `stream` to a new Framer, whole or in chunks `smith` picks, taking
+/// messages as they complete.
+fn frame(gpa: std.mem.Allocator, stream: []const u8, out: *Framing, smith: ?*std.testing.Smith) !void {
+    var f: Framer = .{};
+    defer f.deinit(gpa);
+    var fed: usize = 0;
+    // where the next message should start in `stream`
+    var off: usize = 0;
+    while (fed < stream.len) {
+        const left: u32 = @intCast(stream.len - fed);
+        const n = if (smith) |s| s.valueRangeAtMost(u32, 1, left) else left;
+        try f.feed(gpa, stream[fed..][0..n]);
+        fed += n;
+        while (true) {
+            const msg = (f.next() catch |err| {
+                out.err = err;
+                return;
+            }) orelse break;
+            // messages are the stream in order, nothing skipped or repeated
+            try std.testing.expectEqualSlices(u8, stream[off..][0..msg.len], msg);
+            // and the decoder agrees each is exactly one whole value
+            var d: msgpack.Decoder = .{};
+            d.feed(msg);
+            try msgpack.skip(&d);
+            try std.testing.expectEqual(0, d.input.len);
+            off += msg.len;
+            try out.lens.append(gpa, msg.len);
+        }
+    }
+}
+
+/// A fuzz input for `splitsDontMatter` carrying `stream`, in the form
+/// `Smith.slice` reads: a 4-byte little-endian length, then the bytes. With
+/// nothing after it, every chunk size reads as 1, so seeds are fed a byte at
+/// a time.
+fn seed(comptime stream: []const u8) []const u8 {
+    var len: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len, stream.len, .little);
+    const input = len ++ stream[0..stream.len].*;
+    return &input;
+}
