@@ -55,6 +55,14 @@ pub const theme_reports_on = "\x1b[?2031h";
 pub const theme_reports_off = "\x1b[?2031l";
 /// Asks for the theme now; the answer is a `dark_theme` event.
 pub const theme_query = "\x1b[?996n";
+/// Asks the terminal for a status report (DSR 5). The answer is a
+/// `status_report` event.
+///
+/// Every terminal answers this query, and terminals answer queries in the
+/// order they get them. So once the status report arrives, the answers to
+/// all earlier queries have arrived too. Neovim never sends this query
+/// itself, so its answer can't be mistaken for an answer meant for Neovim.
+pub const status_query = "\x1b[5n";
 
 /// Modifier keys held with a key or mouse event.
 pub const Mods = packed struct(u8) {
@@ -151,6 +159,8 @@ pub const Event = union(enum) {
     /// The terminal's theme is dark (`true`) or light (`false`): its answer
     /// to `theme_query`, and what it sends on a change once `theme_reports_on`.
     dark_theme: bool,
+    /// The terminal's answer to `status_query`.
+    status_report,
     mouse: Mouse,
     /// A sequence the parser doesn't know, as raw bytes. Valid until the next
     /// `next` or `feed`.
@@ -168,6 +178,7 @@ pub const Event = union(enum) {
             .paste_end => try w.writeAll("paste end"),
             .focus => |in| try w.writeAll(if (in) "focus in" else "focus out"),
             .dark_theme => |dark| try w.writeAll(if (dark) "theme dark" else "theme light"),
+            .status_report => try w.writeAll("status report"),
             .mouse => |m| {
                 try w.print("mouse {s} {s} row={d} col={d}", .{ @tagName(m.button), @tagName(m.action), m.row, m.col });
                 if (!m.mods.isEmpty()) try writeMods(m.mods, w);
@@ -542,6 +553,12 @@ pub const Parser = struct {
             1, 2 => |v| return .{ .dark_theme = v == 1 },
             else => {},
         };
+        // A status report: `CSI 0 n` if the terminal is working, or
+        // `CSI 3 n` if it isn't
+        if (self.marker == 0 and final == 'n' and self.param_count == 1) switch (self.param(0, 0)) {
+            0, 3 => return .status_report,
+            else => {},
+        };
         if (self.marker != 0) return .{ .unknown = sequence };
 
         const mods = Mods.fromParam(self.param(1, 1));
@@ -859,6 +876,11 @@ test "sequences split across reads" {
 test "theme reports" {
     try expectEvents(&.{ "\x1b[?997;1n", "\x1b[?997;2n" }, &.{ .{ .dark_theme = true }, .{ .dark_theme = false } });
     try expectEvents(&.{"\x1b[?997;3n"}, &.{.{ .unknown = "\x1b[?997;3n" }});
+}
+
+test "status reports" {
+    try expectEvents(&.{"\x1b[0n"}, &.{.status_report});
+    try expectEvents(&.{"\x1b[3n"}, &.{.status_report});
 }
 
 test "unknown and broken input" {

@@ -1,5 +1,9 @@
 //! `neorex [nvim args]`: opens Neovim in this pane. Starts the daemon in the
 //! background, then hands it this terminal and waits as its pane helper.
+//!
+//! If Neovim exits before the daemon is ready, as it does for a bad
+//! argument or `--version`, no pane is opened. neorex prints what Neovim
+//! printed and exits with Neovim's status, just as `nvim` would.
 
 const std = @import("std");
 const serve = @import("serve.zig");
@@ -41,14 +45,20 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, nvim_args: []const []const u8) !v
     };
     log.close(io);
 
-    // one byte once it's listening; nothing if it failed
+    // The daemon writes one byte once it's ready, and exits without writing
+    // it if it can't start.
     var ready: [1]u8 = undefined;
     const n = std.posix.read(daemon.stdout.?.handle, &ready) catch 0;
     daemon.stdout.?.close(io);
     daemon.stdout = null;
     if (n != 1) {
-        std.debug.print("neorex: the daemon didn't start; see {s}\n", .{log_path});
-        return error.DaemonFailed;
+        // Either Neovim exited at once or the daemon failed. Both wrote
+        // their reason to the log, so show it and exit as the daemon did.
+        const ended = try daemon.wait(io);
+        var buf: [64 * 1024]u8 = undefined;
+        std.debug.print("{s}", .{try std.Io.Dir.cwd().readFile(io, log_path, &buf)});
+        std.Io.Dir.cwd().deleteFile(io, log_path) catch {};
+        std.process.exit(if (ended == .exited) ended.exited else 1);
     }
     // the daemon outlives us; it's never waited for here
     try pane.run(io, sock, null);

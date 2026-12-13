@@ -31,7 +31,14 @@ pub fn path(buf: []u8, base: []const u8, suffix: []const u8) ![]const u8 {
     return std.fmt.bufPrint(buf, "{s}{s}", .{ base, suffix });
 }
 
-pub fn run(gpa: std.mem.Allocator, io: std.Io, base: []const u8, nvim_args: []const []const u8) !void {
+/// Runs the daemon until Neovim quits or the last pane closes, and returns
+/// the status to exit with.
+///
+/// The status is 0, unless Neovim exits before the daemon is ready, as it
+/// does for a bad argument or `--version`. Then the daemon never signals
+/// that it's ready and returns Neovim's own status. Everything Neovim
+/// printed is in the log, which the launcher shows.
+pub fn run(gpa: std.mem.Allocator, io: std.Io, base: []const u8, nvim_args: []const []const u8) !u8 {
     // out of the pane's session, so closing the pane doesn't signal us
     _ = std.c.setsid();
 
@@ -62,7 +69,41 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, base: []const u8, nvim_args: []co
     defer server.deinit(io);
     defer std.Io.Dir.cwd().deleteFile(io, sock) catch {};
 
-    // one byte on stdout says we're listening; then stdout goes nowhere
+    // Neovim starts before the daemon says it's ready. If Neovim exits at
+    // once, the launcher can then show why instead of opening a pane.
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(gpa);
+    var cmd_buf: [nvim.runtime.cmd_len]u8 = undefined;
+    try argv.appendSlice(gpa, &.{ "nvim", "--headless", "--listen", nvim_sock, "--cmd", try nvim.runtime.cmd(io, &cmd_buf) });
+    try argv.appendSlice(gpa, nvim_args);
+    // Neovim inherits our stderr, which is the log. Its stdout goes there
+    // too, since that's where `--version` prints.
+    const log_file: std.Io.File = .{ .handle = std.posix.STDERR_FILENO, .flags = .{ .nonblocking = false } };
+    var child = try std.process.spawn(io, .{ .argv = argv.items, .stdin = .ignore, .stdout = .{ .file = log_file } });
+    var nvim_running = true;
+    // after the terminals are restored: SIGHUP makes Neovim save swap files and exit
+    defer if (nvim_running) {
+        _ = std.c.kill(child.id.?, .HUP);
+        _ = child.wait(io) catch {};
+    };
+
+    var nvim_buf: [16 * 1024]u8 = undefined;
+    // Neovim makes its socket a moment after it starts. Keep trying for up
+    // to 2 s, but stop as soon as Neovim exits.
+    var nvim_client = for (0..200) |_| {
+        if (nvim.Nvim.connect(io, nvim_sock, &nvim_buf)) |client| break client else |_| {}
+        var wait_status: c_int = 0;
+        if (std.c.waitpid(child.id.?, &wait_status, std.c.W.NOHANG) > 0) {
+            nvim_running = false;
+            const status: u32 = @bitCast(wait_status);
+            return if (std.c.W.IFEXITED(status)) std.c.W.EXITSTATUS(status) else 1;
+        }
+        try io.sleep(.fromMilliseconds(10), .awake);
+    } else return error.Timeout;
+    defer nvim_client.deinit(gpa);
+
+    // One byte on stdout tells the launcher we're ready, with Neovim running
+    // and the socket listening. After that, stdout goes nowhere.
     if (std.c.write(std.posix.STDOUT_FILENO, "r", 1) != 1) return error.LauncherGone;
     const devnull = std.c.open("/dev/null", .{ .ACCMODE = .RDWR });
     if (devnull >= 0) {
@@ -78,22 +119,6 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, base: []const u8, nvim_args: []co
     var launch_owned = true;
     defer if (launch_owned) launch_surface.destroy(gpa, io, true);
 
-    var argv: std.ArrayList([]const u8) = .empty;
-    defer argv.deinit(gpa);
-    var cmd_buf: [nvim.runtime.cmd_len]u8 = undefined;
-    try argv.appendSlice(gpa, &.{ "nvim", "--headless", "--listen", nvim_sock, "--cmd", try nvim.runtime.cmd(io, &cmd_buf) });
-    try argv.appendSlice(gpa, nvim_args);
-    // its stderr is ours: the log
-    var child = try std.process.spawn(io, .{ .argv = argv.items, .stdin = .ignore, .stdout = .ignore });
-    // after the terminals are restored: SIGHUP makes Neovim save swap files and exit
-    defer {
-        _ = std.c.kill(child.id.?, .HUP);
-        _ = child.wait(io) catch {};
-    }
-
-    var nvim_buf: [16 * 1024]u8 = undefined;
-    var nvim_client = try nvim.Nvim.connectRetry(io, nvim_sock, &nvim_buf);
-    defer nvim_client.deinit(gpa);
     var rex_buf: [16 * 1024]u8 = undefined;
     var rex_client: rex.Client = try .connect(gpa, io, rex_url, &rex_buf);
     defer rex_client.deinit(gpa);
@@ -123,6 +148,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, base: []const u8, nvim_args: []co
     std.debug.print("neorex daemon: {t}\n", .{stop_reason});
     // a clean end needs no log
     std.Io.Dir.cwd().deleteFile(io, log) catch {};
+    return 0;
 }
 
 fn env(name: [*:0]const u8) ?[]const u8 {
