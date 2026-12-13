@@ -115,7 +115,7 @@ test "the daemon ends cleanly and leaves no files behind" {
     }
 }
 
-test "the pane and the tab are named after the file, and put back on exit" {
+test "the pane and the tab are named after the file, the tab only while neorex has focus, and both put back on exit" {
     const cases = [_]struct {
         name: []const u8,
         /// The launching pane's label before neorex starts. Empty is Rex's
@@ -143,6 +143,15 @@ test "the pane and the tab are named after the file, and put back on exit" {
         // The pane takes the file's name. So does the tab, unless the user
         // named it.
         try server.typeInto(first, ":edit notes.txt\r");
+        try waitForLabels(&server, first, "notes.txt", if (c.tab_label.len > 0) c.tab_label else "notes.txt");
+
+        // While another pane in the tab has focus, the tab gets Rex's
+        // default label back, so Rex shows that pane's title. The pane's
+        // terminal reports losing focus with ESC [ O and gaining it with
+        // ESC [ I.
+        try server.typeInto(first, "\x1b[O");
+        try waitForLabels(&server, first, "notes.txt", c.tab_label);
+        try server.typeInto(first, "\x1b[I");
         try waitForLabels(&server, first, "notes.txt", if (c.tab_label.len > 0) c.tab_label else "notes.txt");
 
         try server.typeInto(first, ":qa!\r");

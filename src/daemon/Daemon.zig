@@ -225,7 +225,7 @@ fn afterBatch(self: *Daemon) !void {
         };
     }
     // Without Rex the label can't be sent, so it isn't marked as sent.
-    if (self.rex_session.conn != .closed) if (self.titles.pendingWindowLabel(self.editor.current_win)) |label| {
+    if (self.rex_session.conn != .closed) if (self.titles.pendingWindowLabel(self.editor.current_win, self.editor.ui_focused)) |label| {
         try self.rex_session.setWindowLabel(label);
         try self.titles.markWindowLabeled(self.gpa, label);
     };

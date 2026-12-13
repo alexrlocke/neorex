@@ -1,8 +1,11 @@
 //! Names each pane, and our Rex window's tab, after the file its window
 //! shows. A pane gets it as its block's label and as its terminal's title:
 //! a pane run from a shell shows the running program's title in its header,
-//! not the label. The tab takes the current window's file, unless the user
-//! named it. What outlives us is put back when we exit.
+//! not the label. The tab takes the current window's file while one of our
+//! panes has focus, unless the user named it. When another pane in the tab
+//! has focus, the tab gets Rex's default label back, and Rex shows that
+//! pane's title instead, as it would without us. What outlives us is put
+//! back when we exit.
 //!
 //! Titles never writes to Rex or to a terminal itself. It says which label
 //! each block should have (`pendingLabel`), which label the tab should have
@@ -134,23 +137,27 @@ pub fn pendingLabel(self: *const Titles, p: *const Pane) ?[]const u8 {
 }
 
 /// The label the tab should have but doesn't yet, or null if there's none
-/// to send. The tab is named after the file in `current_win`, Neovim's
-/// current window. The caller sends the label, then calls
-/// `markWindowLabeled`.
+/// to send. `focused` says whether one of our panes has focus. If one does,
+/// the tab is named after the file in `current_win`, Neovim's current
+/// window. If none does, the tab gets an empty label, which gives back
+/// Rex's default, and Rex shows the focused pane's title. The caller sends
+/// the label, then calls `markWindowLabeled`.
 ///
 /// A tab the user named keeps its name. No label is sent before a view has
 /// shown the tab's label, so we always know whether the user named it.
-pub fn pendingWindowLabel(self: *const Titles, current_win: i64) ?[]const u8 {
+pub fn pendingWindowLabel(self: *const Titles, current_win: i64, focused: bool) ?[]const u8 {
     if (self.window_named or self.window == null) return null;
+    if (!focused) return if (self.window_label != null) "" else null;
     const name = self.names.get(current_win) orelse return null;
     if (self.window_label) |l| if (std.mem.eql(u8, l, name)) return null;
     return name;
 }
 
 /// Records that the tab was given `label`, the label `pendingWindowLabel`
-/// returned.
+/// returned. An empty label gives back Rex's default, so afterwards the tab
+/// has no label of ours.
 pub fn markWindowLabeled(self: *Titles, gpa: Allocator, label: []const u8) !void {
-    const owned = try gpa.dupe(u8, label);
+    const owned: ?[]u8 = if (label.len == 0) null else try gpa.dupe(u8, label);
     if (self.window_label) |l| gpa.free(l);
     self.window_label = owned;
 }
@@ -255,4 +262,45 @@ test "a view still showing our last tab label, while the next one lands, isn't t
     // Once ours has landed, a label we didn't give means the user named it.
     titles.readWindow(gpa, &panes, old.value, false);
     try testing.expect(titles.window_named);
+}
+
+test "the tab is named after the current window's file only while one of our panes has focus" {
+    const gpa = testing.allocator;
+    const cases = [_]struct {
+        name: []const u8,
+        /// The tab's label when a view first shows it.
+        tab_label: []const u8,
+        /// The label to send while focused, then unfocused, then focused
+        /// again, or null for none.
+        want: [3]?[]const u8,
+    }{
+        .{ .name = "Rex's default", .tab_label = "Window 991999f6", .want = .{ "main.zig", "", "main.zig" } },
+        .{ .name = "a tab the user named", .tab_label = "work", .want = .{ null, null, null } },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.name});
+        var titles: Titles = .{};
+        defer titles.deinit(gpa);
+        var panes: Panes = .{};
+        defer panes.deinit(gpa);
+        try titles.set(gpa, .{ .win = 1000, .name = "main.zig" });
+        const json = try std.fmt.allocPrint(gpa,
+            \\{{"window_id": "window:01a1a062-8349-7616-b660-c2da991999f6", "label": "{s}"}}
+        , .{c.tab_label});
+        defer gpa.free(json);
+        const view = try std.json.parseFromSlice(std.json.Value, gpa, json, .{});
+        defer view.deinit();
+        titles.readWindow(gpa, &panes, view.value, false);
+
+        for (c.want, [_]bool{ true, false, true }) |want, focused| {
+            // Before focus comes back, a view shows the tab as we left it.
+            // A tab we gave back Rex's default isn't one the user named.
+            if (focused and titles.window_label == null) titles.readWindow(gpa, &panes, view.value, false);
+            const got = titles.pendingWindowLabel(1000, focused);
+            if (want) |w| try testing.expectEqualStrings(w, got.?) else try testing.expectEqual(null, got);
+            if (got) |l| try titles.markWindowLabeled(gpa, l);
+            // Once sent, it isn't sent again on the next batch.
+            try testing.expectEqual(null, titles.pendingWindowLabel(1000, focused));
+        }
+    }
 }
