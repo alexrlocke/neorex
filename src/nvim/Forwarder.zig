@@ -94,7 +94,7 @@ pub fn feed(self: *Forwarder, nvim: *Nvim, bytes: []const u8) !bool {
             try args.send(nvim, to.grid);
         },
         .dark_theme => |dark| try setBackground(nvim, dark),
-        .unknown => {},
+        .status_report, .unknown => {},
     };
     try sendKeys(nvim, &keys);
     try nvim.flush();

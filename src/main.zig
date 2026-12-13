@@ -46,7 +46,7 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(2);
     });
     // started by the launcher, not by people
-    if (eql(cmd, "daemon") and rest.len >= 1) return serve.run(gpa, io, rest[0], rest[1..]);
+    if (eql(cmd, "daemon") and rest.len >= 1) std.process.exit(try serve.run(gpa, io, rest[0], rest[1..]));
     for ([_][]const u8{ "debug-keys", "debug-panes", "debug-rex", "pane", "daemon" }) |known| {
         if (eql(cmd, known)) {
             std.debug.print("{s}", .{usage});

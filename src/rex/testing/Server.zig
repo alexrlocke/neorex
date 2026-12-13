@@ -21,6 +21,11 @@
 //! points into the server's own directory, so the files they make are
 //! removed with it.
 //!
+//! Each block's terminal answers the queries a program sends it, as Rex's
+//! terminals do: the theme, device attributes and status (see `queries`).
+//! Set `answer_delay_ms` to make the answers arrive late, like those of a
+//! terminal on a slow connection.
+//!
 //! The server only does work while the test waits on it, through
 //! `waitUntil` and the waits built on it. Programs that write to their
 //! terminal between waits are held up until the next one.
@@ -79,11 +84,33 @@ pub const Block = struct {
     node: u32,
     /// The block's label, or null for Rex's default. The server owns it.
     label: ?[]u8 = null,
+    /// How many bytes of `output` have been searched for queries.
+    scanned: usize = 0,
+    /// Answers to the program's queries that haven't been sent yet, oldest
+    /// first.
+    answers: std.ArrayList(Answer) = .empty,
 
     /// Whether the program has written `bytes` to its terminal.
     pub fn wrote(self: *const Block, bytes: []const u8) bool {
         return std.mem.indexOf(u8, self.output.items, bytes) != null;
     }
+};
+
+/// An answer that a block's terminal will send to its program.
+const Answer = struct {
+    /// When to send it, in milliseconds on the awake clock.
+    due_ms: i64,
+    bytes: []const u8,
+};
+
+/// The queries a block's terminal answers, and its answer to each.
+const queries = [_]struct { query: []const u8, answer: []const u8 }{
+    // the theme, which is always dark
+    .{ .query = "\x1b[?996n", .answer = "\x1b[?997;1n" },
+    // primary device attributes: a VT220 with color
+    .{ .query = "\x1b[c", .answer = "\x1b[?62;22c" },
+    // a status report: working
+    .{ .query = "\x1b[5n", .answer = "\x1b[0n" },
 };
 
 /// A request the program under test sent.
@@ -129,6 +156,9 @@ revision: i64 = 1,
 seq: i64 = 0,
 /// The counter that `newId` makes ids from.
 last_id: u32 = 1,
+/// How long a block's terminal takes to answer a query. Rex answers at
+/// once. A terminal on a slow connection can take much longer.
+answer_delay_ms: u32 = 0,
 
 /// The program under test's connection.
 const Conn = struct {
@@ -242,6 +272,7 @@ pub fn deinit(s: *Server) void {
         _ = std.c.close(b.pty.master);
         if (!b.exited) _ = std.c.waitpid(b.pty.pid, null, 0);
         b.output.deinit(s.gpa);
+        b.answers.deinit(s.gpa);
         if (b.label) |l| s.gpa.free(l);
     }
     if (s.window_label) |l| s.gpa.free(l);
@@ -360,6 +391,17 @@ pub fn waitForExit(s: *Server, i: usize) !void {
     }.done);
 }
 
+/// Waits until block `i`'s terminal has answered every query its program
+/// has sent so far. With `answer_delay_ms` set, this is how a test knows
+/// the last answer has been sent.
+pub fn waitForAnswers(s: *Server, i: usize) !void {
+    try s.waitUntil(i, struct {
+        fn done(index: usize, server: *const Server) bool {
+            return server.blocks.items[index].answers.items.len == 0;
+        }
+    }.done);
+}
+
 /// Waits until the program under test has sent a request for `method`,
 /// and returns the latest one. A request sent before the wait counts too.
 pub fn waitForRequest(s: *Server, method: []const u8) !Request {
@@ -402,7 +444,14 @@ fn serve(s: *Server, timeout_ms: i32) !void {
         n += 1;
     }
 
-    _ = try std.posix.poll(fds[0..n], timeout_ms);
+    // Wake in time to send the next answer.
+    var wait_ms = timeout_ms;
+    const now = s.nowMs();
+    for (s.blocks.items) |b| {
+        if (b.answers.items.len > 0) wait_ms = @intCast(std.math.clamp(b.answers.items[0].due_ms - now, 0, wait_ms));
+    }
+
+    _ = try std.posix.poll(fds[0..n], wait_ms);
     for (fds[0..n], sources[0..n]) |fd, source| {
         if (fd.revents == 0) continue;
         switch (source) {
@@ -411,9 +460,55 @@ fn serve(s: *Server, timeout_ms: i32) !void {
             .block => |i| try s.onBlockReadable(i),
         }
     }
+    s.sendDueAnswers();
     for (s.blocks.items) |*b| {
         if (!b.exited and std.c.waitpid(b.pty.pid, null, std.c.W.NOHANG) > 0) b.exited = true;
     }
+}
+
+/// The time on the awake clock, in milliseconds.
+fn nowMs(s: *const Server) i64 {
+    return std.Io.Clock.awake.now(s.io).toMilliseconds();
+}
+
+/// Sends each block's program the answers that are due, by typing them
+/// into its terminal. If the program has already exited, the answers go
+/// to whatever reads the terminal next, as they would in Rex.
+fn sendDueAnswers(s: *Server) void {
+    const now = s.nowMs();
+    for (s.blocks.items) |*b| {
+        var sent: usize = 0;
+        for (b.answers.items) |a| {
+            if (a.due_ms > now) break;
+            writeAll(b.pty.master, a.bytes) catch {};
+            sent += 1;
+        }
+        b.answers.replaceRangeAssumeCapacity(0, sent, &.{});
+    }
+}
+
+/// Searches block `i`'s new output for queries, and queues an answer to
+/// each, due after `answer_delay_ms`. A query split across two reads is
+/// answered once the rest of it arrives.
+fn answerQueries(s: *Server, i: usize) !void {
+    const b = &s.blocks.items[i];
+    const out = b.output.items;
+    const due = s.nowMs() + s.answer_delay_ms;
+    var at = b.scanned;
+    scan: while (at < out.len) {
+        const rest = out[at..];
+        for (queries) |q| {
+            if (std.mem.startsWith(u8, rest, q.query)) {
+                try b.answers.append(s.gpa, .{ .due_ms = due, .bytes = q.answer });
+                at += q.query.len;
+                continue :scan;
+            }
+            // The output ends partway through a query. Wait for the rest.
+            if (rest.len < q.query.len and std.mem.startsWith(u8, q.query, rest)) break :scan;
+        }
+        at += 1;
+    }
+    b.scanned = at;
 }
 
 fn onBlockReadable(s: *Server, i: usize) !void {
@@ -427,6 +522,7 @@ fn onBlockReadable(s: *Server, i: usize) !void {
         return;
     }
     try b.output.appendSlice(s.gpa, buf[0..n]);
+    try s.answerQueries(i);
 }
 
 // The protocol

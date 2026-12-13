@@ -150,6 +150,75 @@ test "the pane and the tab are named after the file, and put back on exit" {
     }
 }
 
+test "when Neovim exits at once, neorex shows what it printed and leaves the shell a clean terminal" {
+    const cases = [_]struct {
+        name: []const u8,
+        /// The arguments neorex passes on to Neovim.
+        args: []const []const u8,
+        /// Keys to type into the pane as soon as neorex takes its terminal.
+        typed: ?[]const u8 = null,
+        /// Part of what neorex should print, which is what `nvim` prints
+        /// with the same arguments. Empty if nothing in particular.
+        prints: []const u8 = "",
+        /// The status neorex should exit with, which is `nvim`'s status.
+        status: u8,
+    }{
+        .{ .name = "Neovim rejects an argument", .args = &.{"--invalid"}, .prints = "nvim: Unknown option argument: \"--invalid\"", .status = 1 },
+        .{ .name = "Neovim prints its version", .args = &.{"--version"}, .prints = "NVIM v", .status = 0 },
+        .{ .name = "Neovim quits as soon as it starts", .args = &.{ "--clean", "-n" }, .typed = ":qa!\r", .status = 0 },
+    };
+    // neorex runs in a shell, as it does in a Rex pane. When neorex exits,
+    // the shell reads a line. Anything neorex left unread in the terminal's
+    // input, such as a late answer to a query, shows up in that line.
+    const script =
+        \\"$@"; echo "neorex exited with $?"
+        \\IFS= read -r line; printf 'shell read: [%s]\nend of test\n' "$line"
+    ;
+    try requireNvim();
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.name});
+        var server: Server = try .init(testing.allocator, testing.io, testing.environ);
+        defer server.deinit();
+        errdefer printDiagnostics(&server);
+        // The terminal answers queries slowly, like one on a slow
+        // connection. The answers then arrive after neorex has exited,
+        // unless neorex waits for them.
+        server.answer_delay_ms = 300;
+
+        const argv = try std.mem.concat(testing.allocator, []const u8, &.{ &.{ "/bin/sh", "-c", script, "sh", test_options.neorex_exe }, c.args });
+        defer testing.allocator.free(argv);
+        const first = try server.openWindow(argv);
+        if (c.typed) |keys| {
+            try server.waitForOutput(first, modes.editor_on);
+            try server.typeInto(first, keys);
+        }
+        // Type the shell's next line only once every answer has been sent,
+        // so a leftover answer would come before it.
+        try server.waitForOutput(first, "neorex exited with ");
+        try server.waitForAnswers(first);
+        try server.typeInto(first, "ls\r");
+        try server.waitForOutput(first, "end of test");
+
+        const out = server.blocks.items[first].output.items;
+        try expectContains(out, c.prints);
+        var exited_buf: [32]u8 = undefined;
+        try expectContains(out, try std.fmt.bufPrint(&exited_buf, "neorex exited with {d}\r\n", .{c.status}));
+        try expectContains(out, "shell read: [ls]");
+        // neorex showed the log, so it deleted it.
+        try server.waitUntil({}, struct {
+            fn done(_: void, s: *const Server) bool {
+                var dir = std.Io.Dir.openDirAbsolute(s.io, s.dir, .{ .iterate = true }) catch return false;
+                defer dir.close(s.io);
+                var it = dir.iterate();
+                while (it.next(s.io) catch return false) |entry| {
+                    if (std.mem.startsWith(u8, entry.name, "neorex-")) return false;
+                }
+                return true;
+            }
+        }.done);
+    }
+}
+
 /// Waits until block `i` has the label `pane` and the window has the label
 /// `tab`. Empty is Rex's default.
 fn waitForLabels(s: *Server, i: usize, pane: []const u8, tab: []const u8) !void {

@@ -41,6 +41,9 @@ pub fn create(gpa: std.mem.Allocator, helper_socket: net.Stream, tty: std.posix.
 pub fn destroy(self: *Surface, gpa: std.mem.Allocator, io: std.Io, restore: bool) void {
     if (restore) {
         self.terminal.writer.writeAll(term.modes.editor_off) catch {};
+        // `editor_on` asked for the theme, and the answer may still be on
+        // its way. Read it here, or the shell gets it as typed input.
+        self.terminal.drainAnswers(io, 1000);
         self.terminal.deinit();
     }
     _ = std.c.close(self.terminal.fd);

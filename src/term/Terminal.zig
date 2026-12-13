@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const input = @import("input.zig");
 
 const Terminal = @This();
 
@@ -89,6 +90,88 @@ test "raw mode round trip on a pty" {
     term.deinit();
     const back = try getattr(slave);
     try std.testing.expect(back.lflag.ICANON);
+}
+
+test "drainAnswers reads the answers the terminal has sent" {
+    const cases = [_]struct {
+        name: []const u8,
+        /// What the terminal has answered by the time `drainAnswers` runs.
+        answered: []const u8,
+        timeout_ms: u32,
+        /// Whether `drainAnswers` waits out its timeout, because the status
+        /// report never comes.
+        times_out: bool,
+    }{
+        .{ .name = "a theme answer, then a status report", .answered = "\x1b[?997;1n\x1b[0n", .timeout_ms = 5000, .times_out = false },
+        .{ .name = "nothing", .answered = "", .timeout_ms = 50, .times_out = true },
+    };
+    const pt = struct {
+        extern "c" fn posix_openpt(flags: c_int) c_int;
+        extern "c" fn grantpt(fd: c_int) c_int;
+        extern "c" fn unlockpt(fd: c_int) c_int;
+        extern "c" fn ptsname(fd: c_int) ?[*:0]const u8;
+    };
+    const io = std.testing.io;
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.name});
+        const master = pt.posix_openpt(@bitCast(std.c.O{ .ACCMODE = .RDWR, .NOCTTY = true }));
+        if (master < 0) return error.SkipZigTest;
+        defer _ = std.c.close(master);
+        if (pt.grantpt(master) != 0 or pt.unlockpt(master) != 0) return error.SkipZigTest;
+        const name = pt.ptsname(master) orelse return error.SkipZigTest;
+        const slave = std.c.open(name, .{ .ACCMODE = .RDWR, .NOCTTY = true });
+        if (slave < 0) return error.SkipZigTest;
+        defer _ = std.c.close(slave);
+
+        var buf: [64]u8 = undefined;
+        var term = try Terminal.init(slave, &buf);
+        try writeAll(master, c.answered);
+        const start = std.Io.Clock.awake.now(io).toMilliseconds();
+        term.drainAnswers(io, c.timeout_ms);
+        const took = std.Io.Clock.awake.now(io).toMilliseconds() - start;
+        try std.testing.expectEqual(c.times_out, took >= c.timeout_ms);
+
+        // It asked for a status report.
+        var out: [64]u8 = undefined;
+        const sent_len = try std.posix.read(master, &out);
+        try std.testing.expectEqualStrings(input.status_query, out[0..sent_len]);
+        // It read every answer, so the next read gets only what's typed next.
+        try writeAll(master, "ls");
+        const read_len = try std.posix.read(slave, &out);
+        try std.testing.expectEqualStrings("ls", out[0..read_len]);
+        term.deinit();
+    }
+}
+
+/// Reads the answers to every query sent so far, and throws them away.
+///
+/// A terminal answers a query, such as `input.theme_query`, by typing the
+/// answer as input. If the program exits before the answer arrives, the
+/// answer goes to whatever reads the terminal next, such as the shell,
+/// which shows it as text like `^[[?997;1n`. Call this before `deinit` to
+/// prevent that.
+///
+/// It sends what's buffered, then `input.status_query`, and reads until the
+/// status report arrives. Terminals answer in order, so every earlier answer
+/// has been read by then. It gives up after `timeout_ms`, or if the terminal
+/// closes. Anything typed meanwhile is thrown away as well, just as `deinit`
+/// throws away unread input.
+pub fn drainAnswers(self: *Terminal, io: std.Io, timeout_ms: u32) void {
+    self.writer.writeAll(input.status_query) catch return;
+    self.flush() catch return;
+    var parser: input.Parser = .{};
+    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + timeout_ms;
+    while (true) {
+        const left = deadline - std.Io.Clock.awake.now(io).toMilliseconds();
+        if (left <= 0) return;
+        var fds = [_]std.c.pollfd{.{ .fd = self.fd, .events = std.c.POLL.IN, .revents = 0 }};
+        if ((std.posix.poll(&fds, @intCast(left)) catch return) == 0) return;
+        var buf: [256]u8 = undefined;
+        const n = std.posix.read(self.fd, &buf) catch return;
+        if (n == 0) return;
+        parser.feed(buf[0..n]);
+        while (parser.next()) |event| if (event == .status_report) return;
+    }
 }
 
 /// Current size in cells.
