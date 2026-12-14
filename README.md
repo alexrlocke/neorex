@@ -276,14 +276,13 @@ Setting `g:clipboard` yourself turns this off.
 
 ## Plans
 
-Much of neorex will be split out into standalone Zig modules, and later into
-their own packages:
+The parts of neorex that any Rex application could use will move to their own
+repository, as Zig modules, possibly:
 
-- a Neovim RPC client (msgpack, message framing, requests)
 - a Rex API client (WebSocket and the control protocol)
-- terminal key input (the kitty keyboard protocol)
-
-neorex should then be easier to extend to other editors that provide similar processes for running external windows.
+- terminal key input (the kitty keyboard protocol) and tty modes
+- a renderer that draws cell grids into Rex panes
+- handing a pane's terminal to another process (`neorex pane`'s fd passing)
 
 ## License
 

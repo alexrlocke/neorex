@@ -9,14 +9,23 @@ permissions:
   contents: write
 
 jobs:
+  # all of CI's tests, Neovim and golden ones included, on every OS and mode
+  test:
+    uses: ./.github/workflows/ci.yml
+
   release:
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - uses: mlugg/setup-zig@v2
+      # the flake's Zig, the same one CI tests with. The dev shell also has
+      # Neovim nightly: nix-community's cache saves building it.
+      - uses: cachix/install-nix-action@v31
         with:
-          version: 0.17.0
+          extra_nix_config: |
+            extra-substituters = https://nix-community.cachix.org
+            extra-trusted-public-keys = nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs=
 
       - name: Check tag matches build.zig.zon version
         run: |
@@ -26,10 +35,6 @@ jobs:
             exit 1
           fi
 
-      # in the mode the binaries ship in
-      - name: Test
-        run: zig build test -Doptimize=ReleaseSafe
-
       # Zig cross-compiles everything from one Linux runner. Linux builds use
       # musl so the binaries are static and run on any distro.
       - name: Build
@@ -37,7 +42,7 @@ jobs:
           mkdir -p dist
           for target in x86_64-linux-musl aarch64-linux-musl x86_64-macos aarch64-macos; do
             name="neorex-${target%-musl}"
-            zig build -Dtarget="$target" -Doptimize=ReleaseSafe -Dstrip --prefix "stage/$name"
+            nix develop -c zig build -Dtarget="$target" -Doptimize=ReleaseSafe -Dstrip --prefix "stage/$name"
             cp LICENSE README.md "stage/$name/"
             tar -C stage -czf "dist/$name.tar.gz" "$name"
           done

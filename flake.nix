@@ -41,6 +41,13 @@
         };
       });
 
+      # `nix flake check`: builds the package and runs its tests. Neovim isn't
+      # in the build sandbox, so the tests that need it skip; CI runs those
+      # in the dev shell.
+      checks = forAllSystems (pkgs: {
+        default = self.packages.${pkgs.stdenv.hostPlatform.system}.default.overrideAttrs { doCheck = true; };
+      });
+
       # adds pkgs.neorex; uses this flake's build so the user's nixpkgs
       # doesn't need Zig 0.17
       overlays.default = final: prev: {
