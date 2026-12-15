@@ -1,9 +1,11 @@
-//! One of Neovim's grids: its cells, dirty rows, cursor and pending scrolls.
-//! `Grids` routes redraw events here by grid id.
+//! A rectangle of terminal cells, ready to draw.
+//!
+//! Each cell holds its text and a highlight id. The grid also tracks which
+//! rows changed since the last frame, where the cursor is, and any scrolls
+//! the terminal can repeat instead of redrawing the rows they moved.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const msgpack = @import("msgpack");
 
 const Grid = @This();
 
@@ -57,12 +59,17 @@ pub fn pendingScrolls(self: *const Grid) []const Scroll {
     return self.scrolls[0..self.scrolls_len];
 }
 
-pub fn row(self: *const Grid, r: u32) []const Cell {
+/// The cells of row `r`. You can write to them through the returned slice.
+/// After changing a row, set its bit in `dirty` so the next frame redraws it.
+pub fn row(self: *const Grid, r: u32) []Cell {
     return self.cells[r * self.width ..][0..self.width];
 }
 
-/// New size, keeping the cells that still fit; the rest are blank. Every
-/// row is dirty. Neovim only redraws a resized window's rows that changed.
+/// Changes the size to `w` columns by `h` rows. Cells that still fit keep
+/// their contents, and new cells are blank.
+///
+/// Every row is marked dirty. The terminal has to redraw the whole grid at
+/// its new size, even if the caller only rewrites the rows that changed.
 pub fn resize(self: *Grid, gpa: Allocator, w: u32, h: u32) !void {
     const cells = try gpa.alloc(Cell, @as(usize, w) * h);
     @memset(cells, .{});
@@ -85,35 +92,13 @@ pub fn clear(self: *Grid) void {
     self.scrolls_len = 0;
 }
 
-/// `grid_line`'s cells: `[text, hl_id?, repeat?]`, from column `col`.
-pub fn line(self: *Grid, d: *msgpack.Decoder, r: u32, col: u32) !void {
-    if (r >= self.height) return error.BadMessage;
-    const dst = self.cells[r * self.width ..][0..self.width];
-    var c = col;
-    // an absent hl_id means the previous cell's
-    var hl: u32 = 0;
-    const count = try msgpack.expectArray(d);
-    for (0..count) |_| {
-        const len = try msgpack.expectArray(d);
-        if (len == 0) return error.BadMessage;
-        const text = try msgpack.expectStr(d);
-        if (len >= 2) hl = try expectInt(d, u32);
-        const repeat: u32 = if (len >= 3) try expectInt(d, u32) else 1;
-        for (3..@max(len, 3)) |_| try msgpack.skip(d);
-        const cell: Cell = .init(text, hl);
-        for (0..repeat) |_| {
-            if (c >= self.width) return error.BadMessage;
-            dst[c] = cell;
-            c += 1;
-        }
-    }
-    self.dirty.set(r);
-}
-
-/// Moves rows `top..bot`, columns `left..right`, up by `rows` (down if
-/// negative). The rows left behind are refilled by grid_line events.
-pub fn scroll(self: *Grid, top: u32, bot: u32, left: u32, right: u32, rows: i64) !void {
-    if (top > bot or bot > self.height or left > right or right > self.width) return error.BadMessage;
+/// Moves the cells in rows `top..bot` and columns `left..right` up by
+/// `rows`, or down if `rows` is negative. The rows the move uncovers keep
+/// their old cells until the caller writes new ones.
+///
+/// Returns `error.OutOfBounds` if the region doesn't fit in the grid.
+pub fn scroll(self: *Grid, top: u32, bot: u32, left: u32, right: u32, rows: i64) error{OutOfBounds}!void {
+    if (top > bot or bot > self.height or left > right or right > self.width) return error.OutOfBounds;
     if (rows == 0) return;
     const n: u32 = @intCast(@min(@abs(rows), bot - top));
     const w = right - left;
@@ -130,7 +115,9 @@ pub fn scroll(self: *Grid, top: u32, bot: u32, left: u32, right: u32, rows: i64)
         }
     }
 
-    // a split window's scroll can't be repeated, so redraw its rows
+    // The terminal can only repeat a scroll that spans the full width and
+    // keeps some rows, and only `max_scrolls` of them per frame. Anything
+    // else redraws the whole region.
     const full = left == 0 and right == self.width;
     if (!full or n == bot - top or self.scrolls_len == max_scrolls) {
         for (top..bot) |r| self.dirty.set(r);
@@ -156,10 +143,6 @@ fn copyRow(self: *Grid, from: u32, to: u32, left: u32, w: u32) void {
     const src = self.cells[from * self.width + left ..][0..w];
     const dst = self.cells[to * self.width + left ..][0..w];
     @memcpy(dst, src);
-}
-
-fn expectInt(d: *msgpack.Decoder, comptime T: type) !T {
-    return std.math.cast(T, try msgpack.expectInt(d)) orelse error.BadMessage;
 }
 
 const testing = std.testing;
@@ -191,7 +174,7 @@ test "scroll up and down" {
     for (0..5) |r| g.cells[r * 2] = .init(&.{@intCast('a' + r)}, 0);
     var buf: [8]u8 = undefined;
 
-    // rows 1..4 up by 1: rows 1..3 get rows 2..4; row 3 is left for grid_line
+    // rows 1..4 up by 1: rows 1..3 get rows 2..4, and row 3 is left to refill
     try g.scroll(1, 4, 0, 2, 1);
     const up = [_][]const u8{ "a ", "c ", "d ", "d ", "e " };
     for (up, 0..) |want, r| try testing.expectEqualStrings(want, rowText(&g, @intCast(r), &buf));
@@ -200,6 +183,13 @@ test "scroll up and down" {
     try g.scroll(0, 5, 0, 2, -2);
     const down = [_][]const u8{ "a ", "c ", "a ", "c ", "d " };
     for (down, 0..) |want, r| try testing.expectEqualStrings(want, rowText(&g, @intCast(r), &buf));
+}
+
+test "a scroll out of range is out of bounds" {
+    var g: Grid = .{};
+    defer g.deinit(testing.allocator);
+    try g.resize(testing.allocator, 2, 3);
+    try testing.expectError(error.OutOfBounds, g.scroll(0, 4, 0, 2, 1));
 }
 
 test "full-width scrolls are kept; dirty rows move with them" {

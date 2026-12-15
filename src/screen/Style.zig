@@ -3,7 +3,6 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const msgpack = @import("msgpack");
 
 const Style = @This();
 
@@ -40,15 +39,15 @@ pub const CursorMode = struct {
     pub const Shape = enum { block, horizontal, vertical };
 };
 
-/// A highlight from `hl_attr_define`. Null colors mean the default.
+/// How to draw text with a highlight. A null color means the matching
+/// default color in `Style`.
 pub const Attr = struct {
     fg: ?u24 = null,
     bg: ?u24 = null,
     sp: ?u24 = null,
-    /// Palette indices from `cterm_attr`, kept only when the highlight has no
-    /// RGB color at all: a colorscheme that sets only ctermfg/ctermbg is
-    /// drawn in the terminal's own palette, so it follows the terminal's
-    /// theme.
+    /// Colors from the terminal's own palette, by index. The renderer uses
+    /// one only when the matching RGB color is null, so the text follows
+    /// the terminal's theme.
     fg_idx: ?u8 = null,
     bg_idx: ?u8 = null,
     bold: bool = false,
@@ -84,6 +83,13 @@ pub fn attr(self: *const Style, hl: u32) Attr {
         return if (i < self.blended_len) self.blended[i].attr else .{};
     }
     return if (hl < self.attrs.items.len) self.attrs.items[hl] else .{};
+}
+
+/// Sets highlight `id` to `value`, replacing any earlier definition. Lower
+/// ids that were never defined get the default highlight.
+pub fn define(self: *Style, gpa: Allocator, id: u32, value: Attr) Allocator.Error!void {
+    if (id >= self.attrs.items.len) try self.attrs.appendNTimes(gpa, .{}, id + 1 - self.attrs.items.len);
+    self.attrs.items[id] = value;
 }
 
 /// The link target of a highlight's text, if it is a hyperlink.
@@ -141,133 +147,14 @@ pub fn cursorMode(self: *const Style) ?CursorMode {
     return self.cursor_modes.items[self.mode_idx];
 }
 
-pub const Event = enum {
-    hl_attr_define,
-    default_colors_set,
-    mode_info_set,
-    mode_change,
-    busy_start,
-    busy_stop,
-};
-
-/// Applies one event's args, after their array header of `len`. Returns
-/// how many args it read.
-pub fn apply(self: *Style, gpa: Allocator, event: Event, d: *msgpack.Decoder, len: u32) !u32 {
-    switch (event) {
-        .hl_attr_define => {
-            if (len < 2) return error.BadMessage;
-            const id = try expectInt(d, u32);
-            var a = try self.readAttr(gpa, d);
-            if (len >= 3) try readCtermColors(d, &a);
-            // A highlight with an RGB color belongs to an RGB colorscheme,
-            // whose palette indices are only for 256-color terminals: the
-            // default Visual is an RGB background with ctermfg=0 (black).
-            if (a.fg != null or a.bg != null or a.sp != null) {
-                a.fg_idx = null;
-                a.bg_idx = null;
-            }
-            if (id >= self.attrs.items.len) try self.attrs.appendNTimes(gpa, .{}, id + 1 - self.attrs.items.len);
-            self.attrs.items[id] = a;
-            return if (len >= 3) 3 else 2;
-        },
-        .default_colors_set => {
-            if (len < 3) return error.BadMessage;
-            self.default_fg = try expectColor(d);
-            self.default_bg = try expectColor(d);
-            self.default_sp = try expectColor(d);
-            return 3;
-        },
-        .mode_info_set => {
-            if (len < 2) return error.BadMessage;
-            self.cursor_style_enabled = try msgpack.expectBool(d);
-            const n = try msgpack.expectArray(d);
-            self.cursor_modes.clearRetainingCapacity();
-            for (0..n) |_| try self.cursor_modes.append(gpa, try readCursorMode(d));
-            return 2;
-        },
-        .mode_change => {
-            if (len < 2) return error.BadMessage;
-            try msgpack.skip(d); // mode name
-            self.mode_idx = try expectInt(d, u32);
-            return 2;
-        },
-        .busy_start, .busy_stop => {
-            self.busy = event == .busy_start;
-            return 0;
-        },
-    }
-}
-
-/// A `mode_info_set` entry. Only shape and blink are used.
-fn readCursorMode(d: *msgpack.Decoder) !CursorMode {
-    var m: CursorMode = .{};
-    var blinkon: i64 = 0;
-    var blinkoff: i64 = 0;
-    const n = try msgpack.expectMap(d);
-    for (0..n) |_| {
-        const key = try msgpack.expectStr(d);
-        if (std.mem.eql(u8, key, "cursor_shape")) {
-            m.shape = std.meta.stringToEnum(CursorMode.Shape, try msgpack.expectStr(d)) orelse .block;
-        } else if (std.mem.eql(u8, key, "blinkon")) {
-            blinkon = try msgpack.expectInt(d);
-        } else if (std.mem.eql(u8, key, "blinkoff")) {
-            blinkoff = try msgpack.expectInt(d);
-        } else {
-            try msgpack.skip(d);
-        }
-    }
-    // as Neovim's TUI decides
-    m.blink = blinkon != 0 and blinkoff != 0;
-    return m;
-}
-
-/// An `rgb_attr` map. Unknown keys are skipped.
-fn readAttr(self: *Style, gpa: Allocator, d: *msgpack.Decoder) !Attr {
-    var a: Attr = .{};
-    const n = try msgpack.expectMap(d);
-    for (0..n) |_| {
-        const key = std.meta.stringToEnum(AttrKey, try msgpack.expectStr(d)) orelse {
-            try msgpack.skip(d);
-            continue;
-        };
-        switch (key) {
-            .foreground => a.fg = try expectColor(d),
-            .background => a.bg = try expectColor(d),
-            .special => a.sp = try expectColor(d),
-            .blend => a.blend = std.math.cast(u8, try msgpack.expectInt(d)) orelse return error.BadMessage,
-            .bold => a.bold = try msgpack.expectBool(d),
-            .italic => a.italic = try msgpack.expectBool(d),
-            .reverse => a.reverse = try msgpack.expectBool(d),
-            .strikethrough => a.strikethrough = try msgpack.expectBool(d),
-            .dim => a.dim = try msgpack.expectBool(d),
-            .blink => a.blink = try msgpack.expectBool(d),
-            .conceal => a.conceal = try msgpack.expectBool(d),
-            .overline => a.overline = try msgpack.expectBool(d),
-            .altfont => a.altfont = try msgpack.expectBool(d),
-            .underline => if (try msgpack.expectBool(d)) {
-                a.underline = .single;
-            },
-            .undercurl => if (try msgpack.expectBool(d)) {
-                a.underline = .curl;
-            },
-            .underdouble => if (try msgpack.expectBool(d)) {
-                a.underline = .double;
-            },
-            .underdotted => if (try msgpack.expectBool(d)) {
-                a.underline = .dotted;
-            },
-            .underdashed => if (try msgpack.expectBool(d)) {
-                a.underline = .dashed;
-            },
-            .url => a.url = try self.intern(gpa, try msgpack.expectStr(d)),
-        }
-    }
-    return a;
-}
-
-/// `target`'s index in `urls`, added if new. Null for a target holding a
-/// control character, which would end the escape sequence that carries it.
-fn intern(self: *Style, gpa: Allocator, target: []const u8) !?u32 {
+/// Stores the link target `target` once and returns its index in `urls`,
+/// the value that `Attr.url` holds. Storing the same target again returns
+/// the same index.
+///
+/// Returns null if `target` contains a control character. The renderer
+/// sends links inside an escape sequence, and a control character would
+/// end that sequence early.
+pub fn intern(self: *Style, gpa: Allocator, target: []const u8) Allocator.Error!?u32 {
     for (target) |c| if (c < 0x20 or c == 0x7f) return null;
     for (self.urls.items, 0..) |u, i| {
         if (std.mem.eql(u8, u, target)) return @intCast(i);
@@ -276,57 +163,6 @@ fn intern(self: *Style, gpa: Allocator, target: []const u8) !?u32 {
     errdefer gpa.free(owned);
     try self.urls.append(gpa, owned);
     return @intCast(self.urls.items.len - 1);
-}
-
-/// The palette colors from a `cterm_attr` map, into `a`. Its other keys
-/// repeat the RGB ones and are skipped.
-fn readCtermColors(d: *msgpack.Decoder, a: *Attr) !void {
-    const n = try msgpack.expectMap(d);
-    for (0..n) |_| {
-        const key = try msgpack.expectStr(d);
-        const idx = if (std.mem.eql(u8, key, "foreground"))
-            &a.fg_idx
-        else if (std.mem.eql(u8, key, "background"))
-            &a.bg_idx
-        else {
-            try msgpack.skip(d);
-            continue;
-        };
-        idx.* = std.math.cast(u8, try msgpack.expectInt(d));
-    }
-}
-
-const AttrKey = enum {
-    foreground,
-    background,
-    special,
-    blend,
-    bold,
-    italic,
-    reverse,
-    strikethrough,
-    dim,
-    blink,
-    conceal,
-    overline,
-    altfont,
-    underline,
-    undercurl,
-    underdouble,
-    underdotted,
-    underdashed,
-    url,
-};
-
-fn expectInt(d: *msgpack.Decoder, comptime T: type) !T {
-    return std.math.cast(T, try msgpack.expectInt(d)) orelse error.BadMessage;
-}
-
-/// An RGB color, or null for -1 (unset).
-fn expectColor(d: *msgpack.Decoder) !?u24 {
-    const n = try msgpack.expectInt(d);
-    if (n == -1) return null;
-    return std.math.cast(u24, n) orelse error.BadMessage;
 }
 
 test "a float blends over what's under it" {
