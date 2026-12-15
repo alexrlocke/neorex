@@ -16,7 +16,7 @@ const net = std.Io.net;
 const Allocator = std.mem.Allocator;
 const Loop = @import("loop.zig").Loop;
 const Surface = @import("Surface.zig");
-const pane_helper = @import("pane_helper.zig");
+const handoff = @import("handoff");
 
 const rex = @import("rex");
 const input = @import("term").input;
@@ -252,11 +252,14 @@ fn sendFocus(self: *Daemon, waited: bool) !void {
 
 // panes
 
-/// A new helper connected: match its hello to a pane waiting for it.
+/// A new helper connected: match its hello to a pane waiting for it. The
+/// hello's token is the id of the window the pane was made for, which is
+/// the `ID` in `neorex pane SOCKET ID`. The launcher's helper sends no
+/// token.
 fn accept(self: *Daemon, server: *net.Server) !void {
-    const hello = try pane_helper.acceptHello(server, self.io);
+    const hello = try handoff.host.accept(server, self.io);
     // its window may have closed before it connected
-    const pane = (if (hello.id) |id| self.panes.byId(id) else null) orelse {
+    const pane = (if (hello.token) |id| self.panes.byId(id) else null) orelse {
         std.debug.print("neorex daemon: a helper for a pane that's gone\n", .{});
         return hello.close(self.io);
     };
@@ -330,10 +333,11 @@ fn onPane(self: *Daemon, pane_token: usize) !void {
 fn onHelper(self: *Daemon, pane: *model.Pane) !void {
     var buf: [64]u8 = undefined;
     const surface = self.surfaces.get(pane.id).?;
-    const n = std.posix.read(surface.helper_socket.socket.handle, &buf) catch 0;
-    if (n == 0) return self.paneGone(pane);
+    // a failed read means the pane is gone, just as a hang-up does
+    const messages = (handoff.host.read(surface.helper_socket, self.io, &buf) catch null) orelse
+        return self.paneGone(pane);
 
-    for (buf[0..n]) |byte| switch (pane_helper.Message.fromByte(byte)) {
+    for (messages) |message| switch (message) {
         .resized => return self.handleResize(pane),
         .hello => {},
         _ => {},

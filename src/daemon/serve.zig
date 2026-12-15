@@ -8,7 +8,7 @@ const net = std.Io.net;
 const Loop = @import("loop.zig").Loop;
 const Daemon = @import("Daemon.zig");
 const Surface = @import("Surface.zig");
-const pane = @import("pane_helper.zig");
+const host = @import("handoff").host;
 
 const rex = @import("rex");
 const nvim = @import("nvim");
@@ -159,7 +159,7 @@ fn env(name: [*:0]const u8) ?[]const u8 {
 fn takePane(gpa: std.mem.Allocator, io: std.Io, server: *net.Server) !*Surface {
     var fds = [_]std.c.pollfd{.{ .fd = server.socket.handle, .events = std.c.POLL.IN, .revents = 0 }};
     if ((std.posix.poll(&fds, 5000) catch 0) == 0) return error.NoPane;
-    const hello = try pane.acceptHello(server, io);
+    const hello = try host.accept(server, io);
     errdefer hello.close(io);
     return Surface.create(gpa, hello.stream, hello.tty);
 }

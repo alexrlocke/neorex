@@ -8,7 +8,7 @@
 const std = @import("std");
 const serve = @import("serve.zig");
 const rex_server = @import("rex").server;
-const pane = @import("pane_helper.zig");
+const helper = @import("handoff").helper;
 
 pub fn run(gpa: std.mem.Allocator, io: std.Io, nvim_args: []const []const u8) !void {
     if (std.c.isatty(std.posix.STDIN_FILENO) == 0) return error.NotATerminal;
@@ -61,5 +61,5 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, nvim_args: []const []const u8) !v
         std.process.exit(if (ended == .exited) ended.exited else 1);
     }
     // the daemon outlives us; it's never waited for here
-    try pane.run(io, sock, null);
+    try helper.run(io, sock, null);
 }

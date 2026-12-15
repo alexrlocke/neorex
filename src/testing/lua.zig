@@ -1,5 +1,6 @@
-//! Runs a Lua spec (test/lua/*_spec.lua) in a headless Neovim. Paths are from
-//! the repository's root, which the integration tests run from.
+//! Runs a Lua spec (test/lua/*_spec.lua) in a headless Neovim of its own.
+//! Paths, test/lua/helpers.lua's among them, are from the repository's root,
+//! which the integration tests run from.
 
 const std = @import("std");
 const testing = std.testing;

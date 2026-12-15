@@ -5,7 +5,7 @@ const debug_events = @import("debug/events.zig");
 const debug_tui = @import("debug/tui.zig");
 const debug_panes = @import("debug/panes.zig");
 const debug_rex = @import("debug/rex.zig");
-const pane = @import("daemon/pane_helper.zig");
+const helper = @import("handoff").helper;
 const launch = @import("daemon/launch.zig");
 const serve = @import("daemon/serve.zig");
 
@@ -40,8 +40,8 @@ pub fn main(init: std.process.Init) !void {
     if (eql(cmd, "debug-tui")) return debug_tui.run(gpa, io, rest);
     if (eql(cmd, "debug-panes") and rest.len == 1) return debug_panes.run(io, rest[0]);
     if (eql(cmd, "debug-rex") and rest.len == 1) return debug_rex.run(gpa, io, rest[0]);
-    if (eql(cmd, "pane") and rest.len == 1) return pane.run(io, rest[0], null);
-    if (eql(cmd, "pane") and rest.len == 2) return pane.run(io, rest[0], std.fmt.parseInt(u32, rest[1], 10) catch {
+    if (eql(cmd, "pane") and rest.len == 1) return helper.run(io, rest[0], null);
+    if (eql(cmd, "pane") and rest.len == 2) return helper.run(io, rest[0], std.fmt.parseInt(u32, rest[1], 10) catch {
         std.debug.print("{s}", .{usage});
         std.process.exit(2);
     });
@@ -64,8 +64,6 @@ test {
     // every file of the app; the modules, integration_tests.zig and
     // golden_tests.zig are their own test modules
     _ = @import("daemon/loop.zig");
-    _ = @import("daemon/fdpass.zig");
-    _ = @import("daemon/pane_helper.zig");
     _ = @import("daemon/Surface.zig");
     _ = @import("daemon/Daemon.zig");
     _ = launch;

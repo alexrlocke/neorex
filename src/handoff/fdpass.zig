@@ -1,14 +1,22 @@
-//! Passing file descriptors over a Unix socket (SCM_RIGHTS).
-//! TLPI section 61.13.3.
+//! Sending a file descriptor to another process over a Unix socket.
+//!
+//! The descriptor travels as `SCM_RIGHTS` ancillary data attached to
+//! ordinary bytes, and the receiver gets its own copy that refers to the
+//! same open file. For background, see section 61.13.3 of *The Linux
+//! Programming Interface* by Michael Kerrisk.
 
 const std = @import("std");
 const net = std.Io.net;
 const fd_t = std.posix.fd_t;
 
-/// Most fds one read takes; extras are closed.
+/// How many descriptors `recv` has room for in one read. It keeps the
+/// first and closes the others.
 const max_fds = 4;
 
-/// Sends `bytes` with a copy of `fd` attached, then flushes.
+/// Sends `bytes` on the stream behind `w`, with a copy of `fd` attached,
+/// and flushes. `bytes` must not be empty, because a descriptor can only
+/// be sent along with data. The caller still owns `fd` and may close it
+/// once this returns.
 pub fn send(w: *net.Stream.Writer, bytes: []const u8, fd: fd_t) !void {
     std.debug.assert(bytes.len > 0);
     var control: [net.cmsg.space(@sizeOf(fd_t))]u8 align(net.cmsg_align) = @splat(0);
@@ -16,21 +24,28 @@ pub fn send(w: *net.Stream.Writer, bytes: []const u8, fd: fd_t) !void {
     header.* = .{ .len = net.cmsg.len(@sizeOf(fd_t)), .level = std.c.SOL.SOCKET, .type = std.c.SCM.RIGHTS };
     @memcpy(net.cmsg.data(header)[0..@sizeOf(fd_t)], std.mem.asBytes(&fd));
 
-    // the fd rides with the first byte sent, so send what's buffered first
+    // the fd goes with the first byte of the next write, so flush any
+    // earlier bytes first
     try w.interface.flush();
     w.control = &control;
     try w.interface.writeAll(bytes);
     try w.interface.flush();
 }
 
+/// What one call to `recv` received.
 pub const Received = struct {
-    /// Bytes read into the buffer; 0 when the peer hung up.
+    /// How many bytes were read into the buffer. 0 means the other end
+    /// closed the connection.
     len: usize,
-    /// A passed fd, close-on-exec. The caller owns it.
+    /// The descriptor sent with those bytes, if any. It is set to close
+    /// on exec, and the caller owns it.
     fd: ?fd_t = null,
 };
 
-/// One read into `buf`, keeping the first passed fd.
+/// Reads once from `stream` into `buf`, like a plain read, and also takes
+/// any descriptor sent with the data. If several were sent, keeps the
+/// first and closes the rest. A connection reset counts as the other end
+/// closing it.
 pub fn recv(stream: net.Stream, io: std.Io, buf: []u8) !Received {
     var control: [net.cmsg.space(max_fds * @sizeOf(fd_t))]u8 align(net.cmsg_align) = undefined;
     var data = [_][]u8{buf};
