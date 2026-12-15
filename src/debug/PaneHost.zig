@@ -4,8 +4,7 @@
 const std = @import("std");
 const net = std.Io.net;
 const Loop = @import("../daemon/loop.zig").Loop;
-const fdpass = @import("../daemon/fdpass.zig");
-const pane = @import("../daemon/pane_helper.zig");
+const handoff = @import("handoff");
 
 const term = @import("term");
 
@@ -68,10 +67,10 @@ pub fn accept(self: *PaneHost, io: std.Io, loop: *const Loop, server: *net.Serve
     const stream = try server.accept(io);
     errdefer stream.close(io);
     var buf: [1]u8 = undefined;
-    const hello = try fdpass.recv(stream, io, &buf);
+    const hello = try handoff.fdpass.recv(stream, io, &buf);
     const tty = hello.fd orelse return error.NoTerminal;
     errdefer _ = std.c.close(tty);
-    if (hello.len != 1 or buf[0] != @backingInt(pane.Message.hello)) return error.BadHello;
+    if (hello.len != 1 or buf[0] != @backingInt(handoff.Message.hello)) return error.BadHello;
 
     const i = for (self.panes, 0..) |p, i| {
         if (p == null) break i;
@@ -92,10 +91,10 @@ pub fn accept(self: *PaneHost, io: std.Io, loop: *const Loop, server: *net.Serve
 /// A message from the helper. False when it hung up.
 fn onMessage(io: std.Io, p: *Pane) !bool {
     var buf: [64]u8 = undefined;
-    const r = try fdpass.recv(p.stream, io, &buf);
+    const r = try handoff.fdpass.recv(p.stream, io, &buf);
     if (r.fd) |fd| _ = std.c.close(fd);
     if (r.len == 0) return false;
-    for (buf[0..r.len]) |b| switch (@as(pane.Message, @fromBackingInt(@intCast(b)))) {
+    for (buf[0..r.len]) |b| switch (@as(handoff.Message, @fromBackingInt(@intCast(b)))) {
         .resized => try printSize(p),
         else => {},
     };

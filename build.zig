@@ -20,6 +20,15 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
 
+    // a pane's process handing its terminal to another over a Unix socket
+    const handoff_mod = b.createModule(.{
+        .root_source_file = b.path("src/handoff/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    handoff_mod.addImport("term", term_mod);
+
     const msgpack_mod = b.createModule(.{
         .root_source_file = b.path("src/msgpack/main.zig"),
         .target = target,
@@ -75,6 +84,7 @@ pub fn build(b: *std.Build) void {
 
     exe.root_module.addImport("rex", rex_mod);
     exe.root_module.addImport("term", term_mod);
+    exe.root_module.addImport("handoff", handoff_mod);
     exe.root_module.addImport("msgpack", msgpack_mod);
     exe.root_module.addImport("screen", screen_mod);
     exe.root_module.addImport("nvim", nvim_mod);
@@ -122,6 +132,7 @@ pub fn build(b: *std.Build) void {
         .{ "app", exe.root_module },
         .{ "rex", rex_mod },
         .{ "term", term_mod },
+        .{ "handoff", handoff_mod },
         .{ "msgpack", msgpack_mod },
         .{ "screen", screen_mod },
         .{ "lua_notes", lua_notes_mod },
