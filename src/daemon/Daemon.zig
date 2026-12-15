@@ -333,10 +333,11 @@ fn onPane(self: *Daemon, pane_token: usize) !void {
 fn onHelper(self: *Daemon, pane: *model.Pane) !void {
     var buf: [64]u8 = undefined;
     const surface = self.surfaces.get(pane.id).?;
-    const n = std.posix.read(surface.helper_socket.socket.handle, &buf) catch 0;
-    if (n == 0) return self.paneGone(pane);
+    // a failed read means the pane is gone, just as a hang-up does
+    const messages = (handoff.host.read(surface.helper_socket, self.io, &buf) catch null) orelse
+        return self.paneGone(pane);
 
-    for (buf[0..n]) |byte| switch (handoff.Message.fromByte(byte)) {
+    for (messages) |message| switch (message) {
         .resized => return self.handleResize(pane),
         .hello => {},
         _ => {},

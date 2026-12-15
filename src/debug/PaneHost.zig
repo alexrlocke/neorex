@@ -4,7 +4,7 @@
 const std = @import("std");
 const net = std.Io.net;
 const Loop = @import("../daemon/loop.zig").Loop;
-const handoff = @import("handoff");
+const host = @import("handoff").host;
 
 const term = @import("term");
 
@@ -64,37 +64,32 @@ pub fn handle(self: *PaneHost, io: std.Io, loop: *const Loop, token: usize) !voi
 /// Takes a new helper's terminal and greets it. Call between batches of
 /// events, so a stale event can't reach a reused slot.
 pub fn accept(self: *PaneHost, io: std.Io, loop: *const Loop, server: *net.Server) !void {
-    const stream = try server.accept(io);
-    errdefer stream.close(io);
-    var buf: [1]u8 = undefined;
-    const hello = try handoff.fdpass.recv(stream, io, &buf);
-    const tty = hello.fd orelse return error.NoTerminal;
-    errdefer _ = std.c.close(tty);
-    if (hello.len != 1 or buf[0] != @backingInt(handoff.Message.hello)) return error.BadHello;
+    const hello = try host.accept(server, io);
+    errdefer hello.close(io);
 
     const i = for (self.panes, 0..) |p, i| {
         if (p == null) break i;
     } else return error.TooManyPanes;
-    self.panes[i] = .{ .id = self.next_id, .stream = stream, .terminal = try .init(tty, &self.out_bufs[i]) };
+    self.panes[i] = .{ .id = self.next_id, .stream = hello.stream, .terminal = try .init(hello.tty, &self.out_bufs[i]) };
     self.next_id += 1;
 
     const p = &self.panes[i].?;
-    try loop.addRead(stream.socket.handle, self.base + 2 * i + @backingInt(Source.socket));
-    try loop.addRead(tty, self.base + 2 * i + @backingInt(Source.tty));
-    std.debug.print("pane {d}: attached\n", .{p.id});
+    try loop.addRead(hello.stream.socket.handle, self.base + 2 * i + @backingInt(Source.socket));
+    try loop.addRead(hello.tty, self.base + 2 * i + @backingInt(Source.tty));
+    if (hello.token) |token| {
+        std.debug.print("pane {d}: attached, token {d}\n", .{ p.id, token });
+    } else std.debug.print("pane {d}: attached\n", .{p.id});
     try p.terminal.writer.print("\x1b[H\x1b[2Jneorex pane {d}, driven by {s}.\r\n", .{ p.id, self.name });
     try printSize(p);
     try p.terminal.writer.writeAll("Type to see events. q closes this pane.\r\n");
     try p.terminal.flush();
 }
 
-/// A message from the helper. False when it hung up.
+/// Handles the messages the helper has sent. Returns false if it hung up.
 fn onMessage(io: std.Io, p: *Pane) !bool {
     var buf: [64]u8 = undefined;
-    const r = try handoff.fdpass.recv(p.stream, io, &buf);
-    if (r.fd) |fd| _ = std.c.close(fd);
-    if (r.len == 0) return false;
-    for (buf[0..r.len]) |b| switch (@as(handoff.Message, @fromBackingInt(@intCast(b)))) {
+    const messages = try host.read(p.stream, io, &buf) orelse return false;
+    for (messages) |message| switch (message) {
         .resized => try printSize(p),
         else => {},
     };

@@ -30,8 +30,9 @@
 //! ## Use
 //!
 //! A helper calls `helper.run`. A host listens on its socket and calls
-//! `host.accept` for each helper that connects, then reads `Message` bytes
-//! from that helper's connection. `fdpass` holds the file descriptor
+//! `host.accept` for each helper that connects. Then, each time a helper's
+//! connection is ready to read, it calls `host.read` to get that helper's
+//! messages. `fdpass` holds the file descriptor
 //! passing that both sides are built on, for programs that need it
 //! directly.
 
