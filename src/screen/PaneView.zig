@@ -11,7 +11,7 @@ const Writer = std.Io.Writer;
 const Grid = @import("Grid.zig");
 const Grids = @import("Grids.zig");
 const render = @import("render.zig");
-const Style = @import("Style.zig");
+const Palette = @import("Palette.zig");
 
 const PaneView = @This();
 
@@ -25,11 +25,11 @@ drawn_grid: u32 = 0,
 drawn_size: [2]u32 = .{ 0, 0 },
 /// Message rows drawn over the bottom last frame.
 drawn_msg: u32 = 0,
+/// The cursor drawn last frame, along with its style. A mode change alone,
+/// such as pressing `i` with nothing else on screen changing, must still
+/// reach the terminal, so the style is compared too. Only the pane with the
+/// cursor needs this.
 drawn_cursor: ?render.Cursor = null,
-/// The cursor's look drawn last: a mode change alone, such as `i` with
-/// nothing else on screen changing, must still reach the terminal. Only
-/// the pane with the cursor needs it.
-drawn_mode: ?Style.CursorMode = null,
 /// The floats drawn last frame.
 drawn_floats: [Grids.max_floats]Rect = undefined,
 drawn_floats_len: u8 = 0,
@@ -87,8 +87,8 @@ pub fn resize(self: *PaneView, cols: u32, rows: u32) void {
 /// True if it wrote anything.
 pub fn frame(self: *PaneView, grids: *Grids, grid_id: ?u32, opts: Opts, w: *Writer) Writer.Error!bool {
     const focused = opts.focused;
-    const style = &grids.style;
-    style.clearBlends();
+    const palette = &grids.palette;
+    palette.clearBlends();
     const id = grid_id orelse 0;
     const g: ?*Grid = if (grid_id) |i| grids.get(i) else null;
     const size: [2]u32 = if (g) |gr| .{ gr.width, gr.height } else .{ 0, 0 };
@@ -111,17 +111,16 @@ pub fn frame(self: *PaneView, grids: *Grids, grid_id: ?u32, opts: Opts, w: *Writ
         if (f.dirty.count() > 0 or f.scrolls_len > 0) floats_changed = true;
     }
 
-    const cur = self.cursorAt(grids, g, id, grid_rows, msg, msg_total, msg_n, rects);
+    const cur = styledCursor(grids, self.cursorAt(grids, g, id, grid_rows, msg, msg_total, msg_n, rects));
     const grid_changed = floats_changed or if (g) |gr| gr.dirty.count() > 0 or gr.scrolls_len > 0 else false;
     const msg_changed = if (msg) |m| m.dirty.count() > 0 or msg_n != self.drawn_msg else msg_n != self.drawn_msg;
-    const mode = style.cursorMode();
-    if (!self.full and !grid_changed and !msg_changed and std.meta.eql(cur, self.drawn_cursor) and (cur == null or std.meta.eql(mode, self.drawn_mode))) return false;
+    if (!self.full and !grid_changed and !msg_changed and sameCursor(cur, self.drawn_cursor)) return false;
 
     try render.begin(w);
     var current: ?u32 = null;
     if (self.full) {
         // ED fills with the current background
-        try render.setHl(style, 0, w, &current);
+        try render.setHl(palette, 0, w, &current);
         try w.writeAll("\x1b[2J");
         if (g) |gr| {
             gr.dirty.setAll();
@@ -146,11 +145,11 @@ pub fn frame(self: *PaneView, grids: *Grids, grid_id: ?u32, opts: Opts, w: *Writ
         // rows the messages covered last frame and no longer do
         const old_top = self.rows - @min(self.drawn_msg, self.rows);
         for (@min(old_top, msg_top)..msg_top) |r| {
-            if (r < grid_rows) gr.dirty.set(r) else try render.clearRow(style, @intCast(r), w, &current);
+            if (r < grid_rows) gr.dirty.set(r) else try render.clearRow(palette, @intCast(r), w, &current);
         }
     } else {
         const old_top = self.rows - @min(self.drawn_msg, self.rows);
-        for (@min(old_top, msg_top)..msg_top) |r| try render.clearRow(style, @intCast(r), w, &current);
+        for (@min(old_top, msg_top)..msg_top) |r| try render.clearRow(palette, @intCast(r), w, &current);
     }
     if (g) |gr| {
         var it = gr.dirty.iterator(.{});
@@ -159,24 +158,23 @@ pub fn frame(self: *PaneView, grids: *Grids, grid_id: ?u32, opts: Opts, w: *Writ
             const row = gr.row(@intCast(r));
             var line: [max_cols]Grid.Cell = undefined;
             const shown = compose(grids, row, rects, @intCast(r), @min(self.cols, max_cols), &line);
-            try render.drawRow(shown, style, @intCast(r), self.cols, w, &current);
+            try render.drawRow(shown, palette, @intCast(r), self.cols, w, &current);
         }
         gr.dirty.unsetAll();
     }
     if (msg) |m| if (self.full or msg_changed) {
         for (0..msg_n) |i| {
             const src: u32 = @intCast(msg_total - msg_n + i);
-            try render.drawRow(m.row(src), style, @intCast(msg_top + i), self.cols, w, &current);
+            try render.drawRow(m.row(src), palette, @intCast(msg_top + i), self.cols, w, &current);
         }
     };
-    try render.end(style, cur, w);
+    try render.end(cur, w);
 
     self.full = false;
     self.drawn_grid = id;
     self.drawn_size = size;
     self.drawn_msg = msg_n;
     self.drawn_cursor = cur;
-    self.drawn_mode = mode;
     @memcpy(self.drawn_floats[0..rects.len], rects);
     self.drawn_floats_len = @intCast(rects.len);
     return true;
@@ -275,8 +273,8 @@ pub fn drawnFloats(self: *const PaneView) []const Rect {
 /// Draws just floats `placed`, moved up and left by `origin`, over a blank
 /// terminal: a group shown in a Rex floating pane. True if it wrote anything.
 pub fn frameFloats(self: *PaneView, grids: *Grids, placed: []const Grids.Placed, origin: [2]i32, w: *Writer) Writer.Error!bool {
-    const style = &grids.style;
-    style.clearBlends();
+    const palette = &grids.palette;
+    palette.clearBlends();
     var rects_buf: [Grids.max_floats]Rect = undefined;
     const rects = floatRects(grids, placed, &rects_buf);
     for (rects) |*r| {
@@ -300,14 +298,13 @@ pub fn frameFloats(self: *PaneView, grids: *Grids, placed: []const Grids.Placed,
             if (tr >= 0 and tr < rows) dirty.set(@intCast(tr));
         }
     }
-    const cur = floatCursor(grids, rects, rows, self.cols);
-    const mode = style.cursorMode();
-    if (!self.full and dirty.count() == 0 and std.meta.eql(cur, self.drawn_cursor) and (cur == null or std.meta.eql(mode, self.drawn_mode))) return false;
+    const cur = styledCursor(grids, floatCursor(grids, rects, rows, self.cols));
+    if (!self.full and dirty.count() == 0 and sameCursor(cur, self.drawn_cursor)) return false;
 
     try render.begin(w);
     var current: ?u32 = null;
     if (self.full) {
-        try render.setHl(style, 0, w, &current);
+        try render.setHl(palette, 0, w, &current);
         try w.writeAll("\x1b[2J");
         dirty = .empty;
         for (rects) |r| {
@@ -319,18 +316,35 @@ pub fn frameFloats(self: *PaneView, grids: *Grids, placed: []const Grids.Placed,
     while (it.next()) |r| {
         var line: [max_cols]Grid.Cell = undefined;
         const shown = compose(grids, &.{}, rects, @intCast(r), @min(self.cols, max_cols), &line);
-        try render.drawRow(shown, style, @intCast(r), self.cols, w, &current);
+        try render.drawRow(shown, palette, @intCast(r), self.cols, w, &current);
     }
-    try render.end(style, cur, w);
+    try render.end(cur, w);
 
     self.full = false;
     self.drawn_grid = 0;
     self.drawn_size = .{ 0, 0 };
     self.drawn_cursor = cur;
-    self.drawn_mode = mode;
     @memcpy(self.drawn_floats[0..rects.len], rects);
     self.drawn_floats_len = @intCast(rects.len);
     return true;
+}
+
+/// The cursor at `pos` in the style Neovim wants now, or null if `pos` is
+/// null.
+fn styledCursor(grids: *const Grids, pos: ?render.Cursor) ?render.Cursor {
+    const p = pos orelse return null;
+    return grids.cursor.at(p.row, p.col);
+}
+
+/// Whether `a` and `b` draw the same cursor. Visibility is not compared:
+/// when Neovim only starts or stops being busy, the pane isn't redrawn, and
+/// the cursor shows or hides with the next frame that is.
+fn sameCursor(a: ?render.Cursor, b: ?render.Cursor) bool {
+    var x = a orelse return b == null;
+    var y = b orelse return false;
+    x.visible = true;
+    y.visible = true;
+    return std.meta.eql(x, y);
 }
 
 /// The cursor, if it's on one of the floats and inside the terminal.
@@ -415,7 +429,7 @@ fn compose(grids: *Grids, row: []const Grid.Cell, rects: []const Rect, r: u32, c
         // a wide char cut by the float's edges leaves a blank
         if (left > 0 and line[left].len == 0) line[left - 1] = .{ .hl = line[left - 1].hl };
         if (left + n < width and line[left + n].len == 0) line[left + n] = .{ .hl = line[left + n].hl };
-        for (src[skip..][0..n], left..) |cell, i| line[i] = blendCell(&grids.style, cell, line[0..width], i);
+        for (src[skip..][0..n], left..) |cell, i| line[i] = blendCell(&grids.palette, cell, line[0..width], i);
         if (line[left].len == 0) line[left] = .{ .hl = line[left].hl };
     }
     return line[0..width];
@@ -423,17 +437,17 @@ fn compose(grids: *Grids, row: []const Grid.Cell, rects: []const Rect, r: u32, c
 
 /// Float cell `cell` over `line[i]`. A blended blank lets the text under
 /// it show, unless that's half a wide char.
-fn blendCell(style: *Style, cell: Grid.Cell, line: []const Grid.Cell, i: usize) Grid.Cell {
-    if (style.attr(cell.hl).blend == 0) return cell;
+fn blendCell(palette: *Palette, cell: Grid.Cell, line: []const Grid.Cell, i: usize) Grid.Cell {
+    if (palette.attr(cell.hl).blend == 0) return cell;
     const under = line[i];
     const wide = under.len == 0 or (i + 1 < line.len and line[i + 1].len == 0);
     if (cell.len == 1 and cell.text[0] == ' ' and !wide) {
         var c = under;
-        c.hl = style.blendOver(cell.hl, under.hl, true);
+        c.hl = palette.blendOver(cell.hl, under.hl, true);
         return c;
     }
     var c = cell;
-    c.hl = style.blendOver(cell.hl, under.hl, false);
+    c.hl = palette.blendOver(cell.hl, under.hl, false);
     return c;
 }
 
@@ -551,9 +565,9 @@ test "a mode change alone redraws the cursor's shape" {
     try gs.grids.put(testing.allocator, 2, .{});
     try gs.grids.getPtr(2).?.resize(testing.allocator, 6, 2);
     gs.cursor_grid = 2;
-    gs.style.cursor_style_enabled = true;
-    try gs.style.cursor_modes.append(testing.allocator, .{ .shape = .block });
-    try gs.style.cursor_modes.append(testing.allocator, .{ .shape = .vertical });
+    gs.cursor.style_enabled = true;
+    try gs.cursor.modes.append(testing.allocator, .{ .shape = .block });
+    try gs.cursor.modes.append(testing.allocator, .{ .shape = .bar });
     var view: PaneView = .init(6, 2);
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
@@ -563,14 +577,19 @@ test "a mode change alone redraws the cursor's shape" {
     // insert mode with nothing else changing, as with no statusline or
     // 'showmode': still a bar
     out.clearRetainingCapacity();
-    gs.style.mode_idx = 1;
+    gs.cursor.mode_idx = 1;
     try testing.expect(try view.frame(&gs, 2, .{}, &out.writer));
     try testing.expect(std.mem.indexOf(u8, out.written(), "\x1b[6 q") != null);
     try testing.expect(!try view.frame(&gs, 2, .{}, &out.writer));
 
+    // busy alone waits for the next frame that draws, as it always has
+    gs.cursor.busy = true;
+    try testing.expect(!try view.frame(&gs, 2, .{}, &out.writer));
+    gs.cursor.busy = false;
+
     // a pane without the cursor has nothing to show for it
     gs.cursor_grid = 3;
     try testing.expect(try view.frame(&gs, 2, .{}, &out.writer));
-    gs.style.mode_idx = 0;
+    gs.cursor.mode_idx = 0;
     try testing.expect(!try view.frame(&gs, 2, .{}, &out.writer));
 }

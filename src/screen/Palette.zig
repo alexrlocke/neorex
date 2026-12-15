@@ -1,47 +1,40 @@
-//! Editor-wide drawing state that every grid shares: highlights, default
-//! colors and how the cursor looks.
+//! A table of highlights, looked up by id, and the default colors they fall
+//! back on. Every grid that shares a palette draws its cells with it.
+//!
+//! A palette can also blend one highlight over another, as when a
+//! see-through float covers text. Each blended highlight gets an id of its
+//! own, from `blend_base` up, and lasts for one frame.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-const Style = @This();
+const Palette = @This();
 
-/// Highlight attributes by id. Id 0 is the default.
+/// Highlights by id. Id 0 is the default highlight.
 attrs: std.ArrayList(Attr) = .empty,
-/// The link targets highlights point at (`Attr.url`), each kept once.
+/// The link targets that highlights point to through `Attr.url`. Each
+/// target is stored once.
 urls: std.ArrayList([]u8) = .empty,
-/// Defaults for colors an `Attr` leaves null.
+/// The colors to use where an `Attr` leaves a color null. When these are
+/// null too, the terminal's own default colors show.
 default_fg: ?u24 = null,
 default_bg: ?u24 = null,
 default_sp: ?u24 = null,
-/// Cursor looks by mode, from `mode_info_set`.
-cursor_modes: std.ArrayList(CursorMode) = .empty,
-/// False when 'guicursor' is empty: leave the terminal's cursor alone.
-cursor_style_enabled: bool = false,
-mode_idx: u32 = 0,
-/// Between busy_start and busy_stop, the cursor is hidden.
-busy: bool = false,
-/// Highlights made by blending a float over what's under it, with ids
-/// from `blend_base`. Good for one frame: cleared by `clearBlends`.
+/// The highlights `blendOver` made this frame. `clearBlends` empties it.
 blended: [max_blended]Blended = undefined,
 blended_len: u16 = 0,
 
-/// Ids from here are blended highlights, never Neovim's.
+/// The first id given to a blended highlight. Ids passed to `define` must
+/// be lower.
 pub const blend_base: u32 = 1 << 31;
 const max_blended = 512;
 
 const Blended = struct { front: u32, back: u32, through: bool, attr: Attr };
 
-pub const CursorMode = struct {
-    shape: Shape = .block,
-    blink: bool = false,
-
-    pub const Shape = enum { block, horizontal, vertical };
-};
-
-/// How to draw text with a highlight. A null color means the matching
-/// default color in `Style`.
+/// How to draw text with a highlight: its colors and its text attributes.
+/// A null color uses the palette's matching default.
 pub const Attr = struct {
+    /// The text, background and underline colors, as 0xRRGGBB.
     fg: ?u24 = null,
     bg: ?u24 = null,
     sp: ?u24 = null,
@@ -60,24 +53,27 @@ pub const Attr = struct {
     overline: bool = false,
     altfont: bool = false,
     underline: Underline = .none,
-    /// 0 to 100.
+    /// How see-through the highlight is when `blendOver` puts it over
+    /// another, from 0 (solid) to 100 (fully see-through).
     blend: u8 = 0,
-    /// Index of the link target in `Style.urls`: the text is a hyperlink.
+    /// When the text is a hyperlink, the index of its target in
+    /// `Palette.urls`.
     url: ?u32 = null,
 
     pub const Underline = enum { none, single, curl, double, dotted, dashed };
 };
 
-pub fn deinit(self: *Style, gpa: Allocator) void {
+/// Frees the palette's memory, including its link targets.
+pub fn deinit(self: *Palette, gpa: Allocator) void {
     self.attrs.deinit(gpa);
     for (self.urls.items) |u| gpa.free(u);
     self.urls.deinit(gpa);
-    self.cursor_modes.deinit(gpa);
     self.* = undefined;
 }
 
-/// Highlight `hl`, or the default for an id never defined.
-pub fn attr(self: *const Style, hl: u32) Attr {
+/// The highlight with id `hl`. An id that was never defined gives the
+/// default highlight.
+pub fn attr(self: *const Palette, hl: u32) Attr {
     if (hl >= blend_base) {
         const i = hl - blend_base;
         return if (i < self.blended_len) self.blended[i].attr else .{};
@@ -85,27 +81,36 @@ pub fn attr(self: *const Style, hl: u32) Attr {
     return if (hl < self.attrs.items.len) self.attrs.items[hl] else .{};
 }
 
-/// Sets highlight `id` to `value`, replacing any earlier definition. Lower
-/// ids that were never defined get the default highlight.
-pub fn define(self: *Style, gpa: Allocator, id: u32, value: Attr) Allocator.Error!void {
+/// Sets highlight `id` to `value`, replacing any earlier one. Ids below
+/// `id` that were never defined get the default highlight.
+pub fn define(self: *Palette, gpa: Allocator, id: u32, value: Attr) Allocator.Error!void {
     if (id >= self.attrs.items.len) try self.attrs.appendNTimes(gpa, .{}, id + 1 - self.attrs.items.len);
     self.attrs.items[id] = value;
 }
 
-/// The link target of a highlight's text, if it is a hyperlink.
-pub fn url(self: *const Style, a: Attr) ?[]const u8 {
+/// The link target of text drawn with `a`, or null if the text is not a
+/// link.
+pub fn url(self: *const Palette, a: Attr) ?[]const u8 {
     return self.urls.items[a.url orelse return null];
 }
 
-/// Forgets the blended highlights; call at the start of each frame.
-pub fn clearBlends(self: *Style) void {
+/// Forgets every blended highlight. Call it at the start of each frame,
+/// because a blended id is only good for the frame that made it.
+pub fn clearBlends(self: *Palette) void {
     self.blended_len = 0;
 }
 
-/// Float highlight `front` over `back`, as Neovim's compositor blends them
-/// by `front`'s blend. `through`: the float's cell is blank and `back`'s
-/// text shows. Just `front` when it doesn't blend or colors are unknown.
-pub fn blendOver(self: *Style, front: u32, back: u32, through: bool) u32 {
+/// Blends highlight `front` over highlight `back`, the way Neovim blends a
+/// float over what's under it, and returns the id of the result.
+///
+/// When `through` is true, the float's cell is blank, so the text of `back`
+/// shows through, faded toward the float's background. Otherwise the
+/// float's own text is kept and only the backgrounds are mixed.
+///
+/// Returns `front` itself when it has no blend, when a color needed for
+/// the mix is unknown, or when this frame has no room for another blended
+/// highlight. Blending the same pair again returns the same id.
+pub fn blendOver(self: *Palette, front: u32, back: u32, through: bool) u32 {
     const f = self.attr(front);
     if (f.blend == 0) return front;
     for (self.blended[0..self.blended_len], 0..) |b, i| {
@@ -129,7 +134,8 @@ pub fn blendOver(self: *Style, front: u32, back: u32, through: bool) u32 {
     return blend_base + self.blended_len - 1;
 }
 
-/// `ratio` percent of `back`, the rest `front`, per channel.
+/// Mixes two colors one channel at a time: `ratio` percent of `back` and
+/// the rest from `front`.
 fn mix(ratio: u8, back: u24, front: u24) u24 {
     const r: u32 = @min(ratio, 100);
     var out: u24 = 0;
@@ -141,12 +147,6 @@ fn mix(ratio: u8, back: u24, front: u24) u24 {
     return out;
 }
 
-/// How the cursor should look now; null to leave it alone.
-pub fn cursorMode(self: *const Style) ?CursorMode {
-    if (!self.cursor_style_enabled or self.mode_idx >= self.cursor_modes.items.len) return null;
-    return self.cursor_modes.items[self.mode_idx];
-}
-
 /// Stores the link target `target` once and returns its index in `urls`,
 /// the value that `Attr.url` holds. Storing the same target again returns
 /// the same index.
@@ -154,7 +154,7 @@ pub fn cursorMode(self: *const Style) ?CursorMode {
 /// Returns null if `target` contains a control character. The renderer
 /// sends links inside an escape sequence, and a control character would
 /// end that sequence early.
-pub fn intern(self: *Style, gpa: Allocator, target: []const u8) Allocator.Error!?u32 {
+pub fn intern(self: *Palette, gpa: Allocator, target: []const u8) Allocator.Error!?u32 {
     for (target) |c| if (c < 0x20 or c == 0x7f) return null;
     for (self.urls.items, 0..) |u, i| {
         if (std.mem.eql(u8, u, target)) return @intCast(i);
@@ -166,9 +166,9 @@ pub fn intern(self: *Style, gpa: Allocator, target: []const u8) Allocator.Error!
 }
 
 test "a float blends over what's under it" {
-    var style: Style = .{ .default_fg = 0xffffff, .default_bg = 0x000000 };
-    defer style.deinit(std.testing.allocator);
-    try style.attrs.appendSlice(std.testing.allocator, &.{
+    var palette: Palette = .{ .default_fg = 0xffffff, .default_bg = 0x000000 };
+    defer palette.deinit(std.testing.allocator);
+    try palette.attrs.appendSlice(std.testing.allocator, &.{
         .{},
         .{ .bg = 0x000000, .blend = 60 },
         .{ .fg = 0x6464c8, .bg = 0xc86464 },
@@ -176,37 +176,37 @@ test "a float blends over what's under it" {
         .{ .fg = 0xaaaaaa },
     });
     // no blend: unchanged
-    try std.testing.expectEqual(@as(u32, 3), style.blendOver(3, 2, false));
+    try std.testing.expectEqual(@as(u32, 3), palette.blendOver(3, 2, false));
 
-    const through = style.blendOver(1, 2, true);
+    const through = palette.blendOver(1, 2, true);
     try std.testing.expect(through >= blend_base);
-    const t = style.attr(through);
+    const t = palette.attr(through);
     try std.testing.expectEqual(@as(?u24, 0x3c3c78), t.fg);
     try std.testing.expectEqual(@as(?u24, 0x783c3c), t.bg);
     try std.testing.expectEqual(@as(u8, 0), t.blend);
     // the same pair again: the same id
-    try std.testing.expectEqual(through, style.blendOver(1, 2, true));
+    try std.testing.expectEqual(through, palette.blendOver(1, 2, true));
 
-    const solid = style.attr(style.blendOver(1, 2, false));
+    const solid = palette.attr(palette.blendOver(1, 2, false));
     try std.testing.expectEqual(@as(?u24, null), solid.fg);
     try std.testing.expectEqual(@as(?u24, 0x783c3c), solid.bg);
 
-    style.clearBlends();
-    try std.testing.expectEqual(@as(u16, 0), style.blended_len);
+    palette.clearBlends();
+    try std.testing.expectEqual(@as(u16, 0), palette.blended_len);
 
     // a transparent background: text still dims, the background stays clear
-    style.default_bg = null;
-    const clear = style.attr(style.blendOver(1, 4, true));
+    palette.default_bg = null;
+    const clear = palette.attr(palette.blendOver(1, 4, true));
     try std.testing.expectEqual(@as(?u24, 0x666666), clear.fg);
     try std.testing.expectEqual(@as(?u24, null), clear.bg);
 }
 
 test "link targets are kept once, and never with control characters" {
-    var style: Style = .{};
-    defer style.deinit(std.testing.allocator);
-    const a = try style.intern(std.testing.allocator, "file:///a.html");
-    try std.testing.expectEqual(a, try style.intern(std.testing.allocator, "file:///a.html"));
-    try std.testing.expect(!std.meta.eql(a, try style.intern(std.testing.allocator, "file:///b.html")));
-    try std.testing.expectEqual(@as(?u32, null), try style.intern(std.testing.allocator, "x\x1b\\y"));
-    try std.testing.expectEqual(@as(usize, 2), style.urls.items.len);
+    var palette: Palette = .{};
+    defer palette.deinit(std.testing.allocator);
+    const a = try palette.intern(std.testing.allocator, "file:///a.html");
+    try std.testing.expectEqual(a, try palette.intern(std.testing.allocator, "file:///a.html"));
+    try std.testing.expect(!std.meta.eql(a, try palette.intern(std.testing.allocator, "file:///b.html")));
+    try std.testing.expectEqual(@as(?u32, null), try palette.intern(std.testing.allocator, "x\x1b\\y"));
+    try std.testing.expectEqual(@as(usize, 2), palette.urls.items.len);
 }

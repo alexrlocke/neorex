@@ -5,7 +5,7 @@ const std = @import("std");
 const vt = @import("ghostty-vt");
 const Grid = @import("screen").Grid;
 const Grids = @import("screen").Grids;
-const Style = @import("screen").Style;
+const Palette = @import("screen").Palette;
 const render = @import("screen").render;
 const nvim = @import("nvim");
 
@@ -45,19 +45,20 @@ const Look = struct {
     }
 };
 
-/// A palette color in a `Look`, apart from any RGB one.
-fn palette(i: u8) u32 {
+/// A color from the terminal's palette, as a `Look` stores it: index `i`,
+/// with bit 24 set so it never equals an RGB color.
+fn paletteIndex(i: u8) u32 {
     return 1 << 24 | @as(u32, i);
 }
 
 /// RGB, else the palette index, else the default: as the renderer picks.
 fn pick(c: ?u24, idx: ?u8, default: ?u24) ?u32 {
     if (c) |v| return v;
-    if (idx) |i| return palette(i);
+    if (idx) |i| return paletteIndex(i);
     return if (default) |v| v else null;
 }
 
-fn gridLook(g: *const Style, hl: u32) Look {
+fn gridLook(g: *const Palette, hl: u32) Look {
     const a = g.attr(hl);
     const underline: u3 = switch (a.underline) {
         .none => 0,
@@ -89,7 +90,7 @@ fn termLook(pc: anytype) !Look {
     // EL leaves blanks that carry only a background
     const bg = switch (pc.cell.content_tag) {
         .bg_color_rgb => rgb(pc.cell.content.color_rgb),
-        .bg_color_palette => palette(pc.cell.content.color_palette.data),
+        .bg_color_palette => paletteIndex(pc.cell.content.color_palette.data),
         else => color(s.bg_color),
     };
     return .{
@@ -112,7 +113,7 @@ fn color(c: anytype) ?u32 {
     return switch (c) {
         .none => null,
         .rgb => |v| rgb(v),
-        .palette => |i| palette(i),
+        .palette => |i| paletteIndex(i),
     };
 }
 
@@ -121,15 +122,15 @@ fn rgb(v: anytype) u24 {
 }
 
 /// Fails if Ghostty's screen differs from the grid anywhere, or the cursor
-/// isn't on the grid's.
-fn expectScreen(t: *vt.Terminal, g: *const Grid, style: *const Style) !void {
-    try expectRows(t, g, style, 0, 0, g.height, g.width);
-    try expectCursor(t, style, .{ .row = g.cursor_row, .col = g.cursor_col });
+/// isn't `cursor`.
+fn expectScreen(t: *vt.Terminal, g: *const Grid, palette: *const Palette, cursor: render.Cursor) !void {
+    try expectRows(t, g, palette, 0, 0, g.height, g.width);
+    try expectCursor(t, cursor);
 }
 
 /// Grid rows `first..first + n`, cut at `cols`, must show at terminal rows
 /// from `top`.
-fn expectRows(t: *vt.Terminal, g: *const Grid, style: *const Style, first: u32, top: u32, n: u32, cols: u32) !void {
+fn expectRows(t: *vt.Terminal, g: *const Grid, palette: *const Palette, first: u32, top: u32, n: u32, cols: u32) !void {
     const screen = t.screens.active;
     for (0..n) |i| for (0..@min(g.width, cols)) |c| {
         const r: u32 = @intCast(first + i);
@@ -137,7 +138,7 @@ fn expectRows(t: *vt.Terminal, g: *const Grid, style: *const Style, first: u32, 
         const pc = screen.pages.getCell(.{ .active = .{ .x = @intCast(c), .y = @intCast(top + i) } }) orelse return error.NoCell;
         // a wide char cut at the edge is drawn as a blank
         const cut = c + 1 == cols and c + 1 < g.width and g.row(r)[c + 1].len == 0;
-        expectCell(pc, style, if (cut) .init(" ", cell.hl) else cell) catch |err| {
+        expectCell(pc, palette, if (cut) .init(" ", cell.hl) else cell) catch |err| {
             std.debug.print("golden: grid row {d} col {d} ({s}) at terminal row {d}: {t}\n", .{ r, c, cell.str(), top + i, err });
             try dump(t, g);
             return err;
@@ -145,8 +146,10 @@ fn expectRows(t: *vt.Terminal, g: *const Grid, style: *const Style, first: u32, 
     };
 }
 
-/// The cursor must be at `want` and showing, or hidden if null.
-fn expectCursor(t: *vt.Terminal, style: *const Style, want: ?render.Cursor) !void {
+/// Fails unless the terminal's cursor matches `want`: in the same cell,
+/// shown only if `want` is visible, and in its shape and blink if it has a
+/// shape. A null `want` means the cursor must be hidden.
+fn expectCursor(t: *vt.Terminal, want: ?render.Cursor) !void {
     const screen = t.screens.active;
     const c = want orelse {
         if (t.modes.get(.cursor_visible)) return error.CursorVisibility;
@@ -156,19 +159,19 @@ fn expectCursor(t: *vt.Terminal, style: *const Style, want: ?render.Cursor) !voi
         std.debug.print("golden: cursor at {d},{d}, want {d},{d}\n", .{ screen.cursor.y, screen.cursor.x, c.row, c.col });
         return error.CursorMismatch;
     }
-    if (t.modes.get(.cursor_visible) == style.busy) return error.CursorVisibility;
-    if (style.cursorMode()) |m| {
-        const shape: @TypeOf(screen.cursor.cursor_style) = switch (m.shape) {
+    if (t.modes.get(.cursor_visible) != c.visible) return error.CursorVisibility;
+    if (c.shape) |s| {
+        const shape: @TypeOf(screen.cursor.cursor_style) = switch (s) {
             .block => .block,
-            .horizontal => .underline,
-            .vertical => .bar,
+            .underline => .underline,
+            .bar => .bar,
         };
         if (screen.cursor.cursor_style != shape) return error.CursorShape;
-        if (t.modes.get(.cursor_blinking) != m.blink) return error.CursorBlink;
+        if (t.modes.get(.cursor_blinking) != c.blink) return error.CursorBlink;
     }
 }
 
-fn expectCell(pc: anytype, style: *const Style, cell: Grid.Cell) !void {
+fn expectCell(pc: anytype, palette: *const Palette, cell: Grid.Cell) !void {
     if (cell.len == 0) {
         if (pc.cell.wide != .spacer_tail) return error.WantSpacer;
         return;
@@ -190,7 +193,7 @@ fn expectCell(pc: anytype, style: *const Style, cell: Grid.Cell) !void {
     };
     if (!std.mem.eql(u21, want[0..n], got[0..m])) return error.TextMismatch;
 
-    var expected = gridLook(style, cell.hl);
+    var expected = gridLook(palette, cell.hl);
     var actual = try termLook(pc);
     if (n == 1 and want[0] == ' ') {
         expected = expected.blank();
@@ -202,7 +205,7 @@ fn expectCell(pc: anytype, style: *const Style, cell: Grid.Cell) !void {
     }
     // a blank has nothing to click
     if (n == 1 and want[0] == ' ') return;
-    const want_link = style.url(style.attr(cell.hl));
+    const want_link = palette.url(palette.attr(cell.hl));
     const got_link = termLink(pc);
     if (want_link == null and got_link == null) return;
     if (want_link == null or got_link == null or !std.mem.eql(u8, want_link.?, got_link.?)) {
@@ -229,13 +232,14 @@ fn dump(t: *vt.Terminal, g: *const Grid) !void {
     }
 }
 
-/// Renders a frame of `g` into `t`, then checks them against each other.
-fn check(t: *vt.Terminal, g: *Grid, style: *const Style) !void {
+/// Renders a frame of `g` with `cursor` into `t`, then checks them against
+/// each other.
+fn check(t: *vt.Terminal, g: *Grid, palette: *const Palette, cursor: render.Cursor) !void {
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    try render.frame(g, style, &out.writer);
+    try render.frame(g, palette, cursor, &out.writer);
     feed(t, out.written());
-    try expectScreen(t, g, style);
+    try expectScreen(t, g, palette, cursor);
 }
 
 fn feed(t: *vt.Terminal, bytes: []const u8) void {
@@ -251,12 +255,12 @@ fn testTerminal(cols: u16, rows: u16) !vt.Terminal {
 test "styles, wide chars and blanks" {
     var t = try testTerminal(8, 3);
     defer t.deinit(gpa);
-    var style: Style = .{ .default_fg = 0xeeeeee, .default_bg = 0x111111 };
-    defer style.deinit(gpa);
+    var palette: Palette = .{ .default_fg = 0xeeeeee, .default_bg = 0x111111 };
+    defer palette.deinit(gpa);
     var g: Grid = .{};
     defer g.deinit(gpa);
     try g.resize(gpa, 8, 3);
-    try style.attrs.appendSlice(gpa, &.{
+    try palette.attrs.appendSlice(gpa, &.{
         .{},
         .{ .bold = true, .fg = 0xff0000 },
         .{ .bg = 0x0000ff },
@@ -278,36 +282,36 @@ test "styles, wide chars and blanks" {
     for (g.cells[16..24]) |*c| c.* = .init(" ", 4);
     g.cursor_row = 1;
     g.cursor_col = 1;
-    try check(&t, &g, &style);
+    try check(&t, &g, &palette, .{ .row = g.cursor_row, .col = g.cursor_col });
 
     // a second frame redraws only what changed
     g.cells[0] = .init("H", 0);
     g.dirty.set(0);
-    try check(&t, &g, &style);
+    try check(&t, &g, &palette, .{ .row = g.cursor_row, .col = g.cursor_col });
 }
 
 test "links cover their text and nothing drawn after" {
     var t = try testTerminal(8, 2);
     defer t.deinit(gpa);
-    var style: Style = .{ .default_fg = 0xeeeeee, .default_bg = 0x111111 };
-    defer style.deinit(gpa);
+    var palette: Palette = .{ .default_fg = 0xeeeeee, .default_bg = 0x111111 };
+    defer palette.deinit(gpa);
     var g: Grid = .{};
     defer g.deinit(gpa);
     try g.resize(gpa, 8, 2);
-    try style.urls.appendSlice(gpa, &.{ try gpa.dupe(u8, "file:///a.html"), try gpa.dupe(u8, "https://b.example") });
-    try style.attrs.appendSlice(gpa, &.{ .{}, .{ .url = 0, .underline = .single }, .{ .url = 1 } });
+    try palette.urls.appendSlice(gpa, &.{ try gpa.dupe(u8, "file:///a.html"), try gpa.dupe(u8, "https://b.example") });
+    try palette.attrs.appendSlice(gpa, &.{ .{}, .{ .url = 0, .underline = .single }, .{ .url = 1 } });
     // two links side by side, then plain text; the next row starts plain
     for ("ab", 0..) |c, i| g.cells[i] = .init(&.{c}, 1);
     for ("cd", 2..) |c, i| g.cells[i] = .init(&.{c}, 2);
     g.cells[4] = .init("e", 0);
     g.cells[7] = .init("f", 1);
     g.cells[8] = .init("g", 0);
-    try check(&t, &g, &style);
+    try check(&t, &g, &palette, .{ .row = g.cursor_row, .col = g.cursor_col });
 
     // redrawn alone, a row still opens and closes its own links
     g.cells[1] = .init("B", 0);
     g.dirty.set(0);
-    try check(&t, &g, &style);
+    try check(&t, &g, &palette, .{ .row = g.cursor_row, .col = g.cursor_col });
 }
 
 /// Steps of keys for the live test. Each runs once the last has settled.
@@ -370,7 +374,7 @@ test "live neovim session" {
     try testing.expect(stats.scrolls > 0);
     try testing.expect(stats.bar_cursor > 0);
     // Neovim marked the markdown link, so a frame drew it
-    try testing.expect(gs.style.urls.items.len > 0);
+    try testing.expect(gs.palette.urls.items.len > 0);
 }
 
 const Stats = struct { frames: usize = 0, scrolls: usize = 0, bar_cursor: usize = 0 };
@@ -387,9 +391,9 @@ fn settle(nvim_client: *nvim.Nvim, t: *vt.Terminal, gs: *Grids, stats: *Stats) !
                 if (try gs.applyRedraw(gpa, &params)) {
                     const g = gs.get(1) orelse continue;
                     stats.scrolls += g.pendingScrolls().len;
-                    try check(t, g, &gs.style);
+                    try check(t, g, &gs.palette, gs.cursor.at(g.cursor_row, g.cursor_col));
                     stats.frames += 1;
-                    if (gs.style.cursorMode()) |m| stats.bar_cursor += @intFromBool(m.shape == .vertical);
+                    if (gs.cursor.mode()) |m| stats.bar_cursor += @intFromBool(m.shape == .bar);
                 }
             },
             .response => |r| if (r.err != null) return error.NvimError,
@@ -496,7 +500,7 @@ const Multi = struct {
         feed(&p.t, out.written());
 
         const v = &p.view;
-        const style = &m.gs.style;
+        const palette = &m.gs.palette;
         const msg_total = if (focused) m.gs.msgRows() else 0;
         const msg_n = @min(msg_total, v.rows);
         const msg_top = v.rows - msg_n;
@@ -510,10 +514,10 @@ const Multi = struct {
             m.stats.floats += placed.len;
             var shown = try overlay(&m.gs, g, placed, grid_rows, v.cols);
             defer shown.deinit(gpa);
-            try expectRows(&p.t, &shown, style, 0, 0, grid_rows, v.cols);
+            try expectRows(&p.t, &shown, palette, 0, 0, grid_rows, v.cols);
         }
         if (msg_n > 0) {
-            try expectRows(&p.t, m.gs.get(m.gs.msg_grid.?).?, style, msg_total - msg_n, msg_top, msg_n, v.cols);
+            try expectRows(&p.t, m.gs.get(m.gs.msg_grid.?).?, palette, msg_total - msg_n, msg_top, msg_n, v.cols);
             m.stats.msg_rows += msg_n;
         } else {
             // the message line of a pane without focus stays blank
@@ -540,7 +544,7 @@ const Multi = struct {
             want = .{ .row = msg_top + mg.cursor_row - (msg_total - msg_n), .col = mg.cursor_col };
         }
         if (want != null) m.stats.cursors[i] += 1;
-        try expectCursor(&p.t, style, want);
+        try expectCursor(&p.t, if (want) |c| m.gs.cursor.at(c.row, c.col) else null);
     }
 };
 

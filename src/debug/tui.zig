@@ -68,7 +68,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, nvim_args: []const []const u8) !v
                 .notification => |note| if (std.mem.eql(u8, note.method, "redraw")) {
                     var params = note.params;
                     if (try grids.applyRedraw(gpa, &params)) if (grids.get(1)) |grid| {
-                        try render.frame(grid, &grids.style, out);
+                        try render.frame(grid, &grids.palette, grids.cursor.at(grid.cursor_row, grid.cursor_col), out);
                         try terminal.flush();
                     };
                 },

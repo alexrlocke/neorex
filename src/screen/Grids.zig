@@ -7,7 +7,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const msgpack = @import("msgpack");
 const Grid = @import("Grid.zig");
-const Style = @import("Style.zig");
+const Palette = @import("Palette.zig");
+const Cursor = @import("Cursor.zig");
 const decode = @import("decode.zig");
 
 const Grids = @This();
@@ -15,7 +16,11 @@ const Grids = @This();
 grids: std.AutoArrayHashMapUnmanaged(u32, Grid) = .empty,
 /// Windows by grid id.
 wins: std.AutoArrayHashMapUnmanaged(u32, Win) = .empty,
-style: Style = .{},
+/// The highlights every grid is drawn with.
+palette: Palette = .{},
+/// Neovim's cursor state: how the cursor looks in each mode, and whether
+/// Neovim is busy.
+cursor: Cursor = .{},
 /// The grid the cursor is on.
 cursor_grid: u32 = 1,
 /// The message grid, drawn over grid 1 from `msg_row` down.
@@ -87,7 +92,8 @@ pub fn deinit(self: *Grids, gpa: Allocator) void {
     for (self.grids.values()) |*g| g.deinit(gpa);
     self.grids.deinit(gpa);
     self.wins.deinit(gpa);
-    self.style.deinit(gpa);
+    self.palette.deinit(gpa);
+    self.cursor.deinit(gpa);
     self.terminal_out.deinit(gpa);
     self.* = undefined;
 }
@@ -335,9 +341,13 @@ fn apply(self: *Grids, gpa: Allocator, event: Event, d: *msgpack.Decoder, len: u
             self.msg_row = try expectInt(d, u32);
             return 2;
         },
-        .hl_attr_define, .default_colors_set, .mode_info_set, .mode_change, .busy_start, .busy_stop => {
-            const e = std.meta.stringToEnum(decode.StyleEvent, @tagName(event)).?;
-            return decode.styleEvent(&self.style, gpa, e, d, len);
+        .hl_attr_define, .default_colors_set => {
+            const e = std.meta.stringToEnum(decode.PaletteEvent, @tagName(event)).?;
+            return decode.paletteEvent(&self.palette, gpa, e, d, len);
+        },
+        .mode_info_set, .mode_change, .busy_start, .busy_stop => {
+            const e = std.meta.stringToEnum(decode.CursorEvent, @tagName(event)).?;
+            return decode.cursorEvent(&self.cursor, gpa, e, d, len);
         },
         .ui_send => {
             if (len < 1) return error.BadMessage;
@@ -487,7 +497,7 @@ test "resize, line, cursor and flush" {
     try testing.expect(g.dirty.isSet(0) and g.dirty.isSet(1));
 }
 
-test "style events go to the shared style" {
+test "palette and cursor events go to the shared palette and cursor" {
     var gs: Grids = .{};
     defer gs.deinit(testing.allocator);
     _ = try applyTest(&gs, struct {
@@ -497,8 +507,8 @@ test "style events go to the shared style" {
             try ev(w, "busy_start", &.{});
         }
     }.f);
-    try testing.expectEqual(@as(?u24, 0xffffff), gs.style.default_fg);
-    try testing.expect(gs.style.busy);
+    try testing.expectEqual(@as(?u24, 0xffffff), gs.palette.default_fg);
+    try testing.expect(gs.cursor.busy);
 }
 
 test "unknown events are skipped" {

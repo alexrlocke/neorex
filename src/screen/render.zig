@@ -6,21 +6,39 @@
 const std = @import("std");
 const Writer = std.Io.Writer;
 const Grid = @import("Grid.zig");
-const Style = @import("Style.zig");
+const Palette = @import("Palette.zig");
 
-pub const Cursor = struct { row: u32, col: u32 };
+/// The cursor to show at the end of a frame: where it goes and how it looks.
+pub const Cursor = struct {
+    /// The cell the cursor goes to, counted from 0 at the top left.
+    row: u32,
+    col: u32,
+    /// The cursor's shape. Null leaves the terminal's own shape and blink
+    /// as they are.
+    shape: ?Shape = null,
+    /// Whether the cursor blinks. Only used when `shape` is set.
+    blink: bool = false,
+    /// Whether to show the cursor. When false, the cursor still moves to
+    /// `row` and `col` but stays hidden.
+    visible: bool = true,
 
-/// One frame of `grid` filling the terminal: the dirty rows, then the
-/// cursor, inside synchronized output so the terminal shows it all at once.
-/// Clears `grid.dirty`.
-pub fn frame(grid: *Grid, style: *const Style, w: *Writer) Writer.Error!void {
+    /// A cursor shape: a whole cell, a line under the cell, or a thin bar at
+    /// the cell's left edge.
+    pub const Shape = enum { block, underline, bar };
+};
+
+/// Draws one frame of `grid`, which fills the terminal from its top left.
+/// Writes the grid's dirty rows and then places `cursor`, all inside
+/// synchronized output so the terminal shows the frame at once. Pass null
+/// for `cursor` to keep the cursor hidden. Clears `grid.dirty`.
+pub fn frame(grid: *Grid, palette: *const Palette, cursor: ?Cursor, w: *Writer) Writer.Error!void {
     try begin(w);
     try replayScrolls(grid, w);
     var current: ?u32 = null;
     var it = grid.dirty.iterator(.{});
-    while (it.next()) |r| try drawRow(grid.row(@intCast(r)), style, @intCast(r), grid.width, w, &current);
+    while (it.next()) |r| try drawRow(grid.row(@intCast(r)), palette, @intCast(r), grid.width, w, &current);
     grid.dirty.unsetAll();
-    try end(style, .{ .row = grid.cursor_row, .col = grid.cursor_col }, w);
+    try end(cursor, w);
 }
 
 /// Starts a frame: synchronized output on, cursor hidden while drawing.
@@ -47,39 +65,44 @@ pub fn replayScrolls(grid: *Grid, w: *Writer) Writer.Error!void {
     grid.scrolls_len = 0;
 }
 
-/// Ends a frame: the cursor where it belongs, or left hidden if null.
-pub fn end(style: *const Style, cursor: ?Cursor, w: *Writer) Writer.Error!void {
+/// Ends a frame started with `begin`: places `cursor`, then ends
+/// synchronized output. Pass null to keep the cursor hidden.
+pub fn end(cursor: ?Cursor, w: *Writer) Writer.Error!void {
     if (cursor) |c| {
-        if (style.cursorMode()) |m| try writeCursorStyle(m, w);
+        if (c.shape) |s| try writeCursorStyle(s, c.blink, w);
         try w.print("\x1b[0m\x1b[{d};{d}H", .{ c.row + 1, c.col + 1 });
-        if (!style.busy) try w.writeAll("\x1b[?25h");
+        if (c.visible) try w.writeAll("\x1b[?25h");
     } else {
         try w.writeAll("\x1b[0m");
     }
     try w.writeAll("\x1b[?2026l");
 }
 
-/// DECSCUSR: 1 block, 3 underline, 5 bar; one more for steady.
-fn writeCursorStyle(m: Style.CursorMode, w: *Writer) Writer.Error!void {
-    const shape: u8 = switch (m.shape) {
+/// Sets the cursor's shape and blink with DECSCUSR. Its codes are 1 for a
+/// blinking block, 3 for a blinking underline and 5 for a blinking bar.
+/// One more than each gives the same shape without blinking.
+fn writeCursorStyle(shape: Cursor.Shape, blink: bool, w: *Writer) Writer.Error!void {
+    const code: u8 = switch (shape) {
         .block => 1,
-        .horizontal => 3,
-        .vertical => 5,
+        .underline => 3,
+        .bar => 5,
     };
-    try w.print("\x1b[{d} q", .{shape + @intFromBool(!m.blink)});
+    try w.print("\x1b[{d} q", .{code + @intFromBool(!blink)});
 }
 
-/// Draws `row` at terminal row `r`, cut at `cols` columns. `current` is the
-/// SGR the terminal has, null if unknown.
-pub fn drawRow(row: []const Grid.Cell, style: *const Style, r: u32, cols: u32, w: *Writer, current: *?u32) Writer.Error!void {
+/// Draws `row` at terminal row `r`, cut at `cols` columns. `current` holds
+/// the highlight id the terminal is drawing with, or null if unknown, so
+/// repeated highlights are not sent again. It is updated as the row is
+/// drawn.
+pub fn drawRow(row: []const Grid.Cell, palette: *const Palette, r: u32, cols: u32, w: *Writer, current: *?u32) Writer.Error!void {
     const cells = row[0..@min(row.len, cols)];
     try w.print("\x1b[{d};1H", .{r + 1});
-    if (cells.len == 0) return clearToEnd(style, w, current);
+    if (cells.len == 0) return clearToEnd(palette, w, current);
 
     // trailing blanks in the last cell's highlight are cleared, not printed
     const clear_hl = cells[cells.len - 1].hl;
     var clear_col = cells.len;
-    if (canClear(style, clear_hl)) {
+    if (canClear(palette, clear_hl)) {
         while (clear_col > 0 and isBlank(cells[clear_col - 1], clear_hl)) clear_col -= 1;
     }
 
@@ -89,10 +112,10 @@ pub fn drawRow(row: []const Grid.Cell, style: *const Style, r: u32, cols: u32, w
     for (cells[0..clear_col], 0..) |*cell, c| {
         // the right half of a wide char: the terminal already moved past it
         if (cell.len == 0) continue;
-        try setHl(style, cell.hl, w, current);
-        const want = style.attr(cell.hl).url;
+        try setHl(palette, cell.hl, w, current);
+        const want = palette.attr(cell.hl).url;
         if (!std.meta.eql(want, link)) {
-            try writeLink(style.url(.{ .url = want }), w);
+            try writeLink(palette.url(.{ .url = want }), w);
             link = want;
         }
         // a wide char cut in half at the edge would wrap
@@ -102,11 +125,11 @@ pub fn drawRow(row: []const Grid.Cell, style: *const Style, r: u32, cols: u32, w
     if (link != null) try writeLink(null, w);
     if (clear_col < cells.len) {
         // EL fills with the current background
-        try setHl(style, clear_hl, w, current);
+        try setHl(palette, clear_hl, w, current);
         try w.writeAll("\x1b[K");
     } else if (cells.len < cols) {
         // past a grid narrower than the terminal
-        try clearToEnd(style, w, current);
+        try clearToEnd(palette, w, current);
     }
 }
 
@@ -115,20 +138,21 @@ fn writeLink(target: ?[]const u8, w: *Writer) Writer.Error!void {
     try w.print("\x1b]8;;{s}\x1b\\", .{target orelse ""});
 }
 
-/// Blanks terminal row `r` in the default colors.
-pub fn clearRow(style: *const Style, r: u32, w: *Writer, current: *?u32) Writer.Error!void {
+/// Blanks terminal row `r` in the palette's default colors. `current` works
+/// as in `drawRow`.
+pub fn clearRow(palette: *const Palette, r: u32, w: *Writer, current: *?u32) Writer.Error!void {
     try w.print("\x1b[{d};1H", .{r + 1});
-    try clearToEnd(style, w, current);
+    try clearToEnd(palette, w, current);
 }
 
-fn clearToEnd(style: *const Style, w: *Writer, current: *?u32) Writer.Error!void {
-    try setHl(style, 0, w, current);
+fn clearToEnd(palette: *const Palette, w: *Writer, current: *?u32) Writer.Error!void {
+    try setHl(palette, 0, w, current);
     try w.writeAll("\x1b[K");
 }
 
 /// EL keeps only the background, so nothing else may show on a blank.
-fn canClear(style: *const Style, hl: u32) bool {
-    const a = style.attr(hl);
+fn canClear(palette: *const Palette, hl: u32) bool {
+    const a = palette.attr(hl);
     return !a.reverse and !a.strikethrough and !a.overline and a.underline == .none;
 }
 
@@ -136,16 +160,19 @@ fn isBlank(cell: Grid.Cell, hl: u32) bool {
     return cell.hl == hl and std.mem.eql(u8, cell.str(), " ");
 }
 
-pub fn setHl(style: *const Style, hl: u32, w: *Writer, current: *?u32) Writer.Error!void {
+/// Switches the terminal to highlight `hl`. Writes nothing when `current`
+/// says the terminal already has it, and updates `current` otherwise.
+pub fn setHl(palette: *const Palette, hl: u32, w: *Writer, current: *?u32) Writer.Error!void {
     if (current.* == hl) return;
     current.* = hl;
-    try writeSgr(style.attr(hl), style, w);
+    try writeSgr(palette.attr(hl), palette, w);
 }
 
-/// One SGR sequence that resets, then sets everything in `attr`. Colors an
-/// `attr` leaves null use its palette index, then the style's defaults; if
-/// those are null too, the terminal's own (from ext_termcolors).
-pub fn writeSgr(attr: Style.Attr, style: *const Style, w: *Writer) Writer.Error!void {
+/// Writes one SGR sequence that resets the text attributes, then sets
+/// everything in `attr`. A color that `attr` leaves null uses its palette
+/// index if it has one, then the palette's default. If that is null too,
+/// the terminal's own default color shows.
+pub fn writeSgr(attr: Palette.Attr, palette: *const Palette, w: *Writer) Writer.Error!void {
     try w.writeAll("\x1b[0");
     if (attr.bold) try w.writeAll(";1");
     if (attr.dim) try w.writeAll(";2");
@@ -163,9 +190,9 @@ pub fn writeSgr(attr: Style.Attr, style: *const Style, w: *Writer) Writer.Error!
         .dotted => ";4:4",
         .dashed => ";4:5",
     });
-    try writeLayer(w, 30, attr.fg, attr.fg_idx, style.default_fg);
-    try writeLayer(w, 40, attr.bg, attr.bg_idx, style.default_bg);
-    if (attr.underline != .none) try writeColor(w, 58, attr.sp orelse style.default_sp);
+    try writeLayer(w, 30, attr.fg, attr.fg_idx, palette.default_fg);
+    try writeLayer(w, 40, attr.bg, attr.bg_idx, palette.default_bg);
+    if (attr.underline != .none) try writeColor(w, 58, attr.sp orelse palette.default_sp);
     try w.writeByte('m');
 }
 
@@ -192,29 +219,29 @@ fn writeIndexed(w: *Writer, base: u8, i: u8) Writer.Error!void {
 
 const testing = std.testing;
 
-/// A grid and the style it's drawn with.
+/// A grid and the palette it's drawn with.
 const Fixture = struct {
     g: Grid = .{},
-    s: Style = .{},
+    p: Palette = .{},
 
     fn init(w: u32, h: u32) !Fixture {
         var f: Fixture = .{};
         try f.g.resize(testing.allocator, w, h);
-        try f.s.attrs.appendNTimes(testing.allocator, .{}, 3);
-        f.s.attrs.items[1] = .{ .bold = true, .fg = 0xff0000 };
-        f.s.attrs.items[2] = .{ .bg = 0x0000ff };
+        try f.p.attrs.appendNTimes(testing.allocator, .{}, 3);
+        f.p.attrs.items[1] = .{ .bold = true, .fg = 0xff0000 };
+        f.p.attrs.items[2] = .{ .bg = 0x0000ff };
         return f;
     }
 
     fn deinit(f: *Fixture) void {
         f.g.deinit(testing.allocator);
-        f.s.deinit(testing.allocator);
+        f.p.deinit(testing.allocator);
     }
 
     fn expectFrame(f: *Fixture, expected: []const u8) !void {
         var buf: [512]u8 = undefined;
         var w: Writer = .fixed(&buf);
-        try frame(&f.g, &f.s, &w);
+        try frame(&f.g, &f.p, .{ .row = f.g.cursor_row, .col = f.g.cursor_col }, &w);
         try testing.expectEqualStrings(expected, w.buffered());
     }
 };
@@ -279,14 +306,14 @@ test "scrolls go first, inside a scroll region" {
     try testing.expectEqual(@as(usize, 0), g.pendingScrolls().len);
 }
 
-test "cursor style, and busy hides the cursor" {
+test "cursor style, and a cursor left hidden" {
     var f = try Fixture.init(2, 1);
     defer f.deinit();
     f.g.dirty.unsetAll();
-    try f.s.cursor_modes.append(testing.allocator, .{ .shape = .vertical, .blink = true });
-    f.s.cursor_style_enabled = true;
-    f.s.busy = true;
-    try f.expectFrame(begin_s ++ "\x1b[5 q\x1b[0m\x1b[1;1H\x1b[?2026l");
+    var buf: [64]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    try frame(&f.g, &f.p, .{ .row = 0, .col = 0, .shape = .bar, .blink = true, .visible = false }, &w);
+    try testing.expectEqualStrings(begin_s ++ "\x1b[5 q\x1b[0m\x1b[1;1H\x1b[?2026l", w.buffered());
 }
 
 test "rows are cut at the terminal's width; past a narrow grid is cleared" {
@@ -299,18 +326,18 @@ test "rows are cut at the terminal's width; past a narrow grid is cleared" {
     var w: Writer = .fixed(&buf);
     var current: ?u32 = null;
     // the wide char would straddle the edge, so a blank stands in
-    try drawRow(f.g.row(0), &f.s, 0, 3, &w, &current);
+    try drawRow(f.g.row(0), &f.p, 0, 3, &w, &current);
     try testing.expectEqualStrings("\x1b[1;1H\x1b[0;1;38;2;255;0;0mab ", w.buffered());
     w.end = 0;
-    try drawRow(f.g.row(0), &f.s, 0, 6, &w, &current);
+    try drawRow(f.g.row(0), &f.p, 0, 6, &w, &current);
     try testing.expectEqualStrings("\x1b[1;1Hab界\x1b[0m\x1b[K", w.buffered());
 }
 
 test "a link opens at its text and closes before the row ends" {
     var f = try Fixture.init(5, 1);
     defer f.deinit();
-    try f.s.urls.append(testing.allocator, try testing.allocator.dupe(u8, "file:///a.html"));
-    try f.s.attrs.append(testing.allocator, .{ .url = 0 });
+    try f.p.urls.append(testing.allocator, try testing.allocator.dupe(u8, "file:///a.html"));
+    try f.p.attrs.append(testing.allocator, .{ .url = 0 });
     f.g.cells[0] = .init("<", 0);
     f.g.cells[1] = .init("a", 3);
     f.g.cells[2] = .init("b", 3);
@@ -323,19 +350,19 @@ test "a link opens at its text and closes before the row ends" {
 }
 
 test "sgr draws palette indices when RGB is null" {
-    var s: Style = .{ .default_fg = 0x010203 };
+    var p: Palette = .{ .default_fg = 0x010203 };
     var buf: [64]u8 = undefined;
     var w: Writer = .fixed(&buf);
     // RGB wins over the index; an index stands in for the default
-    try writeSgr(.{ .fg = 0xff0000, .fg_idx = 4, .bg_idx = 12 }, &s, &w);
-    try writeSgr(.{ .fg_idx = 3, .bg_idx = 200 }, &s, &w);
+    try writeSgr(.{ .fg = 0xff0000, .fg_idx = 4, .bg_idx = 12 }, &p, &w);
+    try writeSgr(.{ .fg_idx = 3, .bg_idx = 200 }, &p, &w);
     try testing.expectEqualStrings("\x1b[0;38;2;255;0;0;104m" ++ "\x1b[0;33;48;5;200m", w.buffered());
 }
 
 test "sgr uses defaults for null colors" {
-    var s: Style = .{ .default_fg = 0x010203 };
+    var p: Palette = .{ .default_fg = 0x010203 };
     var buf: [128]u8 = undefined;
     var w: Writer = .fixed(&buf);
-    try writeSgr(.{ .italic = true, .underline = .curl, .sp = 0x00ff00 }, &s, &w);
+    try writeSgr(.{ .italic = true, .underline = .curl, .sp = 0x00ff00 }, &p, &w);
     try testing.expectEqualStrings("\x1b[0;3;4:3;38;2;1;2;3;58;2;0;255;0m", w.buffered());
 }

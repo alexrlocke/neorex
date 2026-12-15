@@ -1,8 +1,9 @@
-//! Decodes Neovim's redraw events into a `Grid` or a `Style`.
+//! Decodes Neovim's redraw events into a `Grid`, a `Palette` or a `Cursor`.
 //!
-//! `Grid` and `Style` are plain data and know nothing about Neovim. `Grids`
-//! reads the name of each redraw event and passes its arguments to the
-//! function here that understands them.
+//! `Grid` and `Palette` are plain data and know nothing about Neovim.
+//! `Cursor` holds Neovim's own cursor state, kept apart from them so the
+//! renderer never needs it. `Grids` reads the name of each redraw event and
+//! passes the event's arguments to the function here that understands them.
 //!
 //! Every function returns `error.BadMessage` for an event that doesn't
 //! match what Neovim documents in `:help ui-events`.
@@ -11,7 +12,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const msgpack = @import("msgpack");
 const Grid = @import("Grid.zig");
-const Style = @import("Style.zig");
+const Palette = @import("Palette.zig");
+const Cursor = @import("Cursor.zig");
 
 /// Writes the cells of a `grid_line` event into `grid`, from `row`, `col`
 /// rightwards, and marks the row dirty. `d` must be at the event's array
@@ -42,27 +44,24 @@ pub fn gridLine(grid: *Grid, d: *msgpack.Decoder, row: u32, col: u32) !void {
     grid.dirty.set(row);
 }
 
-/// The redraw events that `styleEvent` applies to a `Style`.
-pub const StyleEvent = enum {
+/// The redraw events that change a `Palette`. `paletteEvent` applies them.
+pub const PaletteEvent = enum {
     hl_attr_define,
     default_colors_set,
-    mode_info_set,
-    mode_change,
-    busy_start,
-    busy_stop,
 };
 
-/// Applies one call of a style event to `style`. `d` must be just past the
-/// header of the call's argument array, and `len` is that array's length.
+/// Applies one call of a palette event to `palette`. `d` must be just past
+/// the header of the call's argument array, and `len` is that array's
+/// length.
 ///
-/// Returns how many arguments it read. The caller skips the rest, which
-/// lets newer versions of Neovim add arguments without breaking this.
-pub fn styleEvent(style: *Style, gpa: Allocator, event: StyleEvent, d: *msgpack.Decoder, len: u32) !u32 {
+/// Returns how many arguments it read. The caller skips any that are left,
+/// so a newer Neovim can add arguments without breaking this.
+pub fn paletteEvent(palette: *Palette, gpa: Allocator, event: PaletteEvent, d: *msgpack.Decoder, len: u32) !u32 {
     switch (event) {
         .hl_attr_define => {
             if (len < 2) return error.BadMessage;
             const id = try expectInt(d, u32);
-            var a = try readAttr(style, gpa, d);
+            var a = try readAttr(palette, gpa, d);
             if (len >= 3) try readCtermColors(d, &a);
             // A highlight with an RGB color belongs to an RGB colorscheme,
             // whose palette indices are only for 256-color terminals: the
@@ -71,48 +70,65 @@ pub fn styleEvent(style: *Style, gpa: Allocator, event: StyleEvent, d: *msgpack.
                 a.fg_idx = null;
                 a.bg_idx = null;
             }
-            try style.define(gpa, id, a);
+            try palette.define(gpa, id, a);
             return if (len >= 3) 3 else 2;
         },
         .default_colors_set => {
             if (len < 3) return error.BadMessage;
-            style.default_fg = try expectColor(d);
-            style.default_bg = try expectColor(d);
-            style.default_sp = try expectColor(d);
+            palette.default_fg = try expectColor(d);
+            palette.default_bg = try expectColor(d);
+            palette.default_sp = try expectColor(d);
             return 3;
         },
+    }
+}
+
+/// The redraw events that change a `Cursor`. `cursorEvent` applies them.
+pub const CursorEvent = enum {
+    mode_info_set,
+    mode_change,
+    busy_start,
+    busy_stop,
+};
+
+/// Applies one call of a cursor event to `cursor`. It takes its arguments
+/// and returns how many it read, just as `paletteEvent` does.
+pub fn cursorEvent(cursor: *Cursor, gpa: Allocator, event: CursorEvent, d: *msgpack.Decoder, len: u32) !u32 {
+    switch (event) {
         .mode_info_set => {
             if (len < 2) return error.BadMessage;
-            style.cursor_style_enabled = try msgpack.expectBool(d);
+            cursor.style_enabled = try msgpack.expectBool(d);
             const n = try msgpack.expectArray(d);
-            style.cursor_modes.clearRetainingCapacity();
-            for (0..n) |_| try style.cursor_modes.append(gpa, try readCursorMode(d));
+            cursor.modes.clearRetainingCapacity();
+            for (0..n) |_| try cursor.modes.append(gpa, try readCursorMode(d));
             return 2;
         },
         .mode_change => {
             if (len < 2) return error.BadMessage;
             try msgpack.skip(d); // mode name
-            style.mode_idx = try expectInt(d, u32);
+            cursor.mode_idx = try expectInt(d, u32);
             return 2;
         },
         .busy_start, .busy_stop => {
-            style.busy = event == .busy_start;
+            cursor.busy = event == .busy_start;
             return 0;
         },
     }
 }
 
-/// Reads one `mode_info_set` entry. Only the cursor shape and blink are
-/// used.
-fn readCursorMode(d: *msgpack.Decoder) !Style.CursorMode {
-    var m: Style.CursorMode = .{};
+/// Reads one `mode_info_set` entry. Only the cursor's shape and blink are
+/// kept. Neovim's "horizontal" and "vertical" shapes become an underline
+/// and a bar.
+fn readCursorMode(d: *msgpack.Decoder) !Cursor.Mode {
+    var m: Cursor.Mode = .{};
     var blinkon: i64 = 0;
     var blinkoff: i64 = 0;
     const n = try msgpack.expectMap(d);
     for (0..n) |_| {
         const key = try msgpack.expectStr(d);
         if (std.mem.eql(u8, key, "cursor_shape")) {
-            m.shape = std.meta.stringToEnum(Style.CursorMode.Shape, try msgpack.expectStr(d)) orelse .block;
+            const shape = try msgpack.expectStr(d);
+            m.shape = if (std.mem.eql(u8, shape, "horizontal")) .underline else if (std.mem.eql(u8, shape, "vertical")) .bar else .block;
         } else if (std.mem.eql(u8, key, "blinkon")) {
             blinkon = try msgpack.expectInt(d);
         } else if (std.mem.eql(u8, key, "blinkoff")) {
@@ -127,9 +143,9 @@ fn readCursorMode(d: *msgpack.Decoder) !Style.CursorMode {
 }
 
 /// Reads an `rgb_attr` map. Unknown keys are skipped. A `url` is stored in
-/// `style`, and the highlight refers to it by index.
-fn readAttr(style: *Style, gpa: Allocator, d: *msgpack.Decoder) !Style.Attr {
-    var a: Style.Attr = .{};
+/// `palette`, and the highlight refers to it by index.
+fn readAttr(palette: *Palette, gpa: Allocator, d: *msgpack.Decoder) !Palette.Attr {
+    var a: Palette.Attr = .{};
     const n = try msgpack.expectMap(d);
     for (0..n) |_| {
         const key = std.meta.stringToEnum(AttrKey, try msgpack.expectStr(d)) orelse {
@@ -165,7 +181,7 @@ fn readAttr(style: *Style, gpa: Allocator, d: *msgpack.Decoder) !Style.Attr {
             .underdashed => if (try msgpack.expectBool(d)) {
                 a.underline = .dashed;
             },
-            .url => a.url = try style.intern(gpa, try msgpack.expectStr(d)),
+            .url => a.url = try palette.intern(gpa, try msgpack.expectStr(d)),
         }
     }
     return a;
@@ -173,7 +189,7 @@ fn readAttr(style: *Style, gpa: Allocator, d: *msgpack.Decoder) !Style.Attr {
 
 /// Reads the palette colors from a `cterm_attr` map into `a`. Its other
 /// keys repeat those in `rgb_attr` and are skipped.
-fn readCtermColors(d: *msgpack.Decoder, a: *Style.Attr) !void {
+fn readCtermColors(d: *msgpack.Decoder, a: *Palette.Attr) !void {
     const n = try msgpack.expectMap(d);
     for (0..n) |_| {
         const key = try msgpack.expectStr(d);
@@ -312,8 +328,8 @@ test "grid_line past the grid's edge is a bad message" {
 }
 
 test "hl_attr_define and default colors" {
-    var style: Style = .{};
-    defer style.deinit(testing.allocator);
+    var palette: Palette = .{};
+    defer palette.deinit(testing.allocator);
     var buf: [256]u8 = undefined;
 
     // [0xffffff, 0x000000, -1, 0, 0]
@@ -322,9 +338,9 @@ test "hl_attr_define and default colors" {
             for ([_]i64{ 0xffffff, 0, -1, 0, 0 }) |v| try msgpack.writeInt(w, v);
         }
     }.f);
-    try testing.expectEqual(@as(u32, 3), try styleEvent(&style, testing.allocator, .default_colors_set, &colors, 5));
-    try testing.expectEqual(@as(?u24, 0xffffff), style.default_fg);
-    try testing.expectEqual(@as(?u24, null), style.default_sp);
+    try testing.expectEqual(@as(u32, 3), try paletteEvent(&palette, testing.allocator, .default_colors_set, &colors, 5));
+    try testing.expectEqual(@as(?u24, 0xffffff), palette.default_fg);
+    try testing.expectEqual(@as(?u24, null), palette.default_sp);
 
     // [5, {fg, bold, undercurl, url}, {}, []]
     var define = try encode(&buf, struct {
@@ -342,20 +358,20 @@ test "hl_attr_define and default colors" {
             try msgpack.writeMapHeader(w, 0);
         }
     }.f);
-    try testing.expectEqual(@as(u32, 3), try styleEvent(&style, testing.allocator, .hl_attr_define, &define, 4));
-    const a = style.attr(5);
+    try testing.expectEqual(@as(u32, 3), try paletteEvent(&palette, testing.allocator, .hl_attr_define, &define, 4));
+    const a = palette.attr(5);
     try testing.expectEqual(@as(?u24, 0x112233), a.fg);
     try testing.expectEqual(@as(?u24, null), a.bg);
     try testing.expect(a.bold and !a.italic);
-    try testing.expectEqual(Style.Attr.Underline.curl, a.underline);
-    try testing.expectEqualStrings("https://neovim.io", style.url(a).?);
-    try testing.expectEqual(@as(?[]const u8, null), style.url(style.attr(0)));
-    try testing.expectEqual(@as(usize, 6), style.attrs.items.len);
+    try testing.expectEqual(Palette.Attr.Underline.curl, a.underline);
+    try testing.expectEqualStrings("https://neovim.io", palette.url(a).?);
+    try testing.expectEqual(@as(?[]const u8, null), palette.url(palette.attr(0)));
+    try testing.expectEqual(@as(usize, 6), palette.attrs.items.len);
 }
 
 test "hl_attr_define keeps palette indices only without RGB colors" {
-    var style: Style = .{};
-    defer style.deinit(testing.allocator);
+    var palette: Palette = .{};
+    defer palette.deinit(testing.allocator);
     var buf: [256]u8 = undefined;
     var d = try encode(&buf, struct {
         // [id, {background?}, {foreground: 4, background: 9}]
@@ -377,22 +393,22 @@ test "hl_attr_define keeps palette indices only without RGB colors" {
             try define(w, 2, 0x112233);
         }
     }.f);
-    _ = try styleEvent(&style, testing.allocator, .hl_attr_define, &d, 3);
-    _ = try styleEvent(&style, testing.allocator, .hl_attr_define, &d, 3);
-    const only = style.attr(1);
+    _ = try paletteEvent(&palette, testing.allocator, .hl_attr_define, &d, 3);
+    _ = try paletteEvent(&palette, testing.allocator, .hl_attr_define, &d, 3);
+    const only = palette.attr(1);
     try testing.expectEqual(@as(?u8, 4), only.fg_idx);
     try testing.expectEqual(@as(?u8, 9), only.bg_idx);
     // like the default Visual: an RGB background, and ctermfg only for
     // 256-color terminals
-    const mixed = style.attr(2);
+    const mixed = palette.attr(2);
     try testing.expectEqual(@as(?u8, null), mixed.fg_idx);
     try testing.expectEqual(@as(?u8, null), mixed.bg_idx);
     try testing.expectEqual(@as(?u24, 0x112233), mixed.bg);
 }
 
 test "cursor modes and busy" {
-    var style: Style = .{};
-    defer style.deinit(testing.allocator);
+    var cursor: Cursor = .{};
+    defer cursor.deinit(testing.allocator);
     var buf: [256]u8 = undefined;
     var d = try encode(&buf, struct {
         fn f(w: *Writer) !void {
@@ -416,15 +432,15 @@ test "cursor modes and busy" {
             try msgpack.writeInt(w, 1);
         }
     }.f);
-    _ = try styleEvent(&style, testing.allocator, .mode_info_set, &d, 2);
-    _ = try styleEvent(&style, testing.allocator, .mode_change, &d, 2);
-    try testing.expectEqual(@as(u32, 0), try styleEvent(&style, testing.allocator, .busy_start, &d, 0));
-    try testing.expectEqual(@as(?Style.CursorMode, .{ .shape = .vertical, .blink = true }), style.cursorMode());
-    try testing.expect(style.busy);
-    _ = try styleEvent(&style, testing.allocator, .busy_stop, &d, 0);
-    try testing.expect(!style.busy);
-    style.mode_idx = 0;
-    try testing.expectEqual(@as(?Style.CursorMode, .{}), style.cursorMode());
-    style.cursor_style_enabled = false;
-    try testing.expectEqual(@as(?Style.CursorMode, null), style.cursorMode());
+    _ = try cursorEvent(&cursor, testing.allocator, .mode_info_set, &d, 2);
+    _ = try cursorEvent(&cursor, testing.allocator, .mode_change, &d, 2);
+    try testing.expectEqual(@as(u32, 0), try cursorEvent(&cursor, testing.allocator, .busy_start, &d, 0));
+    try testing.expectEqual(@as(?Cursor.Mode, .{ .shape = .bar, .blink = true }), cursor.mode());
+    try testing.expect(cursor.busy);
+    _ = try cursorEvent(&cursor, testing.allocator, .busy_stop, &d, 0);
+    try testing.expect(!cursor.busy);
+    cursor.mode_idx = 0;
+    try testing.expectEqual(@as(?Cursor.Mode, .{}), cursor.mode());
+    cursor.style_enabled = false;
+    try testing.expectEqual(@as(?Cursor.Mode, null), cursor.mode());
 }
