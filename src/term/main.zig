@@ -1,4 +1,4 @@
-//! The terminals neorex drives: raw mode, input decoding, modes.
+//! Driving a terminal: raw mode, decoding its input, and switching its modes.
 // TODO: Signals isn't terminal-specific (the event loop is its main
 // user); it lives here only because SIGWINCH is the signal we care about.
 

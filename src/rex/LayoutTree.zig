@@ -1,7 +1,8 @@
 //! A mirror of one Rex window's tiled layout, in the shape `session.view`
-//! gives it: a binary tree where each node is either a block or a split of
-//! two nodes, and every node has its rect. Read again from each view, so
-//! Rex's layout is the only one there is; nothing here is neorex's own.
+//! returns it. The layout is a binary tree. Each node is either a block or
+//! a split of two nodes, and every node has its rect. The tree is read again
+//! from each view, so it always matches Rex and never holds a layout of the
+//! app's own.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;

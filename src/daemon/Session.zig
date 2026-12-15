@@ -1,12 +1,11 @@
-//! Our side of the Rex session: requests in flight, the session view,
-//! and which block Rex has focused.
+//! The daemon's side of its Rex session. It sends the daemon's requests,
+//! keeps track of the ones still waiting for an answer, the latest session
+//! view and the block Rex has focused, and turns what Rex sends back into
+//! updates for the daemon.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const Client = @import("Client.zig");
-const json = @import("json.zig");
-const WebSocket = @import("WebSocket.zig");
-const ids = @import("ids.zig");
+const rex = @import("rex");
 
 const Session = @This();
 
@@ -31,7 +30,7 @@ const Request = union(enum) {
 const Pending = struct { id: u64, req: Request };
 
 gpa: Allocator,
-client: *Client,
+client: *rex.Client,
 session_id: []const u8,
 
 pending_requests: std.ArrayList(Pending) = .empty,
@@ -48,8 +47,8 @@ view: struct {
 /// The block Rex has focused, and our change to it still landing.
 focused_block: union(enum) {
     unknown,
-    settled: ids.Block,
-    requesting: struct { block: ids.Block, in_flight: u32, applied_rev: i64 = 0 },
+    settled: rex.ids.Block,
+    requesting: struct { block: rex.ids.Block, in_flight: u32, applied_rev: i64 = 0 },
 } = .unknown,
 
 /// The Rex window our panes are in, as the daemon last found in a view.
@@ -112,14 +111,17 @@ pub fn next(self: *Session) !?Update {
     while (try self.client.next(self.gpa)) |message| switch (message) {
         .response => |r| if (try self.onResponse(r)) |update| return update,
         .event => |ev| try self.onEvent(ev),
-        .closed => |c| self.onClosed(c),
+        .closed => |c| {
+            std.debug.print("neorex daemon: Rex closed {?d} {s}\n", .{ c.code, c.reason });
+            self.conn = .closed;
+        },
     };
     if (self.conn == .closed) return self.failPendingSplit();
     return null;
 }
 
 /// Asks Rex to focus `maybe_block`, unless it already has or will.
-pub fn focus(self: *Session, maybe_block: ?ids.Block) !void {
+pub fn focus(self: *Session, maybe_block: ?rex.ids.Block) !void {
     if (self.conn == .closed) return;
     const block = maybe_block orelse return;
     if (self.hasFocused(block)) return;
@@ -137,9 +139,9 @@ pub fn focus(self: *Session, maybe_block: ?ids.Block) !void {
 }
 
 /// Rex has focused `maybe_block`, or will once our request lands.
-pub fn hasFocused(self: *const Session, maybe_block: ?ids.Block) bool {
+pub fn hasFocused(self: *const Session, maybe_block: ?rex.ids.Block) bool {
     const focused_block = self.currentFocus() orelse return false;
-    return ids.sameBlock(focused_block, maybe_block orelse return false);
+    return rex.ids.sameBlock(focused_block, maybe_block orelse return false);
 }
 
 /// The creator owns a block and sizes it; this lets the app size it instead.
@@ -214,7 +216,7 @@ pub fn request(
 }
 
 /// Hands an answer to its request's handler.
-pub fn onResponse(self: *Session, res: Client.Response) !?Update {
+pub fn onResponse(self: *Session, res: rex.Client.Response) !?Update {
     const req = self.takePendingRequest(res.id) orelse return null;
     if (res.result == .err) logRequestError(req, res.result.err);
     switch (req) {
@@ -231,15 +233,10 @@ pub fn onResponse(self: *Session, res: Client.Response) !?Update {
 }
 
 /// Only a newer session view matters.
-fn onEvent(self: *Session, event: Client.Event) !void {
+fn onEvent(self: *Session, event: rex.Client.Event) !void {
     if (!std.mem.eql(u8, event.name, "session_view_changed")) return;
-    const rev = json.getInt(event.payload, "revision") orelse return;
+    const rev = rex.json.getInt(event.payload, "revision") orelse return;
     if (rev > self.view.rev) try self.fetchView();
-}
-
-fn onClosed(self: *Session, c: WebSocket.Close) void {
-    std.debug.print("neorex daemon: Rex closed {?d} {s}\n", .{ c.code, c.reason });
-    self.conn = .closed;
 }
 
 /// Closed: no answers will come, so fail the splits still waiting.
@@ -261,7 +258,7 @@ pub fn takePendingRequest(self: *Session, id: u64) ?Request {
 }
 
 /// Attached: a view gives the starting focus.
-fn onAttachResult(self: *Session, result: Client.Result) !void {
+fn onAttachResult(self: *Session, result: rex.Client.Result) !void {
     switch (result) {
         .ok => {
             self.conn = .attached;
@@ -272,7 +269,7 @@ fn onAttachResult(self: *Session, result: Client.Result) !void {
 }
 
 /// Always an update: the pane is waiting either way.
-pub fn onNewSplitResult(pane_id: u32, result: Client.Result) Update {
+pub fn onNewSplitResult(pane_id: u32, result: rex.Client.Result) Update {
     const ok = switch (result) {
         .ok => |val| val,
         .err => return .{ .split_failed = .{ .pane = pane_id } },
@@ -285,7 +282,7 @@ pub fn onNewSplitResult(pane_id: u32, result: Client.Result) Update {
 }
 
 /// Always an update: the pane is waiting either way.
-fn onNewLayerResult(pane_id: u32, result: Client.Result) Update {
+fn onNewLayerResult(pane_id: u32, result: rex.Client.Result) Update {
     const ok = switch (result) {
         .ok => |val| val,
         .err => return .{ .layer_failed = .{ .pane = pane_id } },
@@ -294,33 +291,33 @@ fn onNewLayerResult(pane_id: u32, result: Client.Result) Update {
         logUnexpectedResponse(.{ .new_layer = pane_id }, "block_ids");
         return .{ .layer_failed = .{ .pane = pane_id } };
     };
-    return .{ .layer_made = .{ .pane = pane_id, .block = block, .layer = json.getStr(ok, "layer_id") } };
+    return .{ .layer_made = .{ .pane = pane_id, .block = block, .layer = rex.json.getStr(ok, "layer_id") } };
 }
 
 /// The block a split made.
 fn newBlockId(ok: std.json.Value) ?[]const u8 {
-    const block_ids = json.get(ok, "block_ids") orelse return null;
+    const block_ids = rex.json.get(ok, "block_ids") orelse return null;
     if (block_ids != .array or block_ids.array.items.len == 0) return null;
-    return json.str(block_ids.array.items[0]);
+    return rex.json.str(block_ids.array.items[0]);
 }
 
 /// Records the revision our label change landed at.
-fn onSetWindowLabelResult(self: *Session, result: Client.Result) void {
+fn onSetWindowLabelResult(self: *Session, result: rex.Client.Result) void {
     self.window_label.in_flight -|= 1;
     if (result == .ok) {
-        const rev = json.getInt(result.ok, "revision") orelse 0;
+        const rev = rex.json.getInt(result.ok, "revision") orelse 0;
         if (rev > self.window_label.applied_rev) self.window_label.applied_rev = rev;
     }
 }
 
 /// Records the revision our focus change landed at.
-fn onFocusBlockResult(self: *Session, result: Client.Result) !void {
+fn onFocusBlockResult(self: *Session, result: rex.Client.Result) !void {
     if (self.focused_block != .requesting) return;
     const pending_focus = &self.focused_block.requesting;
     pending_focus.in_flight -= 1;
     switch (result) {
         .ok => |val| {
-            const rev = json.getInt(val, "revision") orelse 0;
+            const rev = rex.json.getInt(val, "revision") orelse 0;
             if (rev > pending_focus.applied_rev) pending_focus.applied_rev = rev;
         },
         // refused => need to ask for view
@@ -329,7 +326,7 @@ fn onFocusBlockResult(self: *Session, result: Client.Result) !void {
 }
 
 /// Applies the view, then fetches again if it was already out of date.
-fn onViewResult(self: *Session, result: Client.Result) !?Update {
+fn onViewResult(self: *Session, result: rex.Client.Result) !?Update {
     const stale = self.view.fetch == .stale;
     self.view.fetch = .idle;
     const update = switch (result) {
@@ -357,36 +354,36 @@ fn fetchView(self: *Session) !void {
 /// Skips views no newer than the last one read. Layout comes first, then
 /// any focus change.
 fn applyView(self: *Session, snapshot: std.json.Value) ?Update {
-    const rev = json.getInt(snapshot, "revision") orelse return null;
+    const rev = rex.json.getInt(snapshot, "revision") orelse return null;
     if (rev <= self.view.rev) return null;
     self.view.rev = rev;
     const focus_update = if (findFocusedBlock(snapshot)) |block| self.applyFocus(block, rev) else blk: {
         logUnexpectedResponse(.view, "focused block");
         break :blk null;
     };
-    const windows = json.get(snapshot, "windows") orelse return focus_update;
+    const windows = rex.json.get(snapshot, "windows") orelse return focus_update;
     if (windows != .array) return focus_update;
     if (focus_update) |u| self.queued_focus = u.focus_moved;
     return .{ .layout = windows.array.items };
 }
 
 /// The focused block of the active window.
-fn findFocusedBlock(snapshot: std.json.Value) ?ids.Block {
-    const active_id = json.getStr(snapshot, "active_window_id") orelse return null;
-    const windows = json.get(snapshot, "windows") orelse return null;
+fn findFocusedBlock(snapshot: std.json.Value) ?rex.ids.Block {
+    const active_id = rex.json.getStr(snapshot, "active_window_id") orelse return null;
+    const windows = rex.json.get(snapshot, "windows") orelse return null;
     if (windows != .array) return null;
     for (windows.array.items) |win| {
-        const win_id = json.getStr(win, "window_id") orelse continue;
+        const win_id = rex.json.getStr(win, "window_id") orelse continue;
         if (std.mem.eql(u8, win_id, active_id)) {
-            const block = json.getStr(win, "focused_block_id") orelse return null;
-            return ids.block(block) catch null;
+            const block = rex.json.getStr(win, "focused_block_id") orelse return null;
+            return rex.ids.block(block) catch null;
         }
     }
     return null;
 }
 
 /// Reports focus the user moved; echoes of our own change are ignored.
-fn applyFocus(self: *Session, block: ids.Block, rev: i64) ?Update {
+fn applyFocus(self: *Session, block: rex.ids.Block, rev: i64) ?Update {
     switch (self.focused_block) {
         .requesting => |pending_focus| {
             if (pending_focus.in_flight > 0 or rev < pending_focus.applied_rev) return null;
@@ -407,7 +404,7 @@ fn applyFocus(self: *Session, block: ids.Block, rev: i64) ?Update {
 }
 
 /// The block Rex has focused, as we last saw or asked.
-fn currentFocus(self: *const Session) ?ids.Block {
+fn currentFocus(self: *const Session) ?rex.ids.Block {
     return switch (self.focused_block) {
         .unknown => null,
         .settled => |last_focused| last_focused,
@@ -418,7 +415,7 @@ fn currentFocus(self: *const Session) ?ids.Block {
 // Loggers
 
 /// Rex refused a request.
-pub fn logRequestError(req: Request, e: Client.Error) void {
+pub fn logRequestError(req: Request, e: rex.Client.Error) void {
     switch (req) {
         .new_split => |pane| std.debug.print(
             "neorex daemon: Rex new_split for pane {d} failed: {s}: {s}\n",

@@ -16,6 +16,7 @@ const net = std.Io.net;
 const Allocator = std.mem.Allocator;
 const Loop = @import("loop.zig").Loop;
 const Surface = @import("Surface.zig");
+const Session = @import("Session.zig");
 const handoff = @import("handoff");
 
 const rex = @import("rex");
@@ -40,7 +41,7 @@ panes: model.Panes = .{},
 /// Daemon owns them. `connectPane` adds a pane's terminal, and
 /// `removePane` or `deinit` hangs it up.
 surfaces: std.AutoHashMapUnmanaged(u32, *Surface) = .empty,
-rex_session: rex.Session,
+rex_session: Session,
 /// The connection to Neovim. Only Daemon writes to it.
 nvim_client: *nvim.Nvim,
 /// What we know about Neovim, such as its current window and the UI's size.

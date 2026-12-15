@@ -5,6 +5,7 @@ const std = @import("std");
 const Writer = std.Io.Writer;
 const input = @import("term").input;
 const Nvim = @import("Nvim.zig");
+const writeKey = @import("keys.zig").write;
 
 const msgpack = @import("msgpack");
 
@@ -68,7 +69,7 @@ pub fn feed(self: *Forwarder, nvim: *Nvim, bytes: []const u8) !bool {
             if (self.ctrl_q_quits and isQuit(k)) return false;
             // room for the longest key name
             if (keys.unusedCapacityLen() < 32) try sendKeys(nvim, &keys);
-            try input.writeNvim(k, &keys);
+            try writeKey(k, &keys);
         },
         .paste_start => self.paste_phase = 1,
         .paste => |text| {

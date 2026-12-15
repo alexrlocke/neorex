@@ -6,6 +6,7 @@ pub const rpc = @import("rpc.zig");
 pub const windows = @import("windows.zig");
 pub const Options = @import("Options.zig");
 pub const Forwarder = @import("Forwarder.zig");
+pub const keys = @import("keys.zig");
 pub const runtime = @import("runtime.zig");
 
 test {

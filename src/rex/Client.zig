@@ -36,6 +36,16 @@ pub const Message = union(enum) {
     closed: WebSocket.Close,
 };
 
+/// How a client introduces itself to the server when it connects. Rex shows
+/// this in its list of connected clients, so the user can tell which app is
+/// which.
+pub const Identity = struct {
+    /// The kind of client. Apps use the default, `"other"`.
+    kind: []const u8 = "other",
+    /// A short name for the app, such as `"my-app"`.
+    name: []const u8,
+};
+
 pub const Result = union(enum) { ok: Value, err: Error };
 
 pub const Response = struct {
@@ -65,9 +75,15 @@ pub const Welcome = struct {
     api_revision: i64,
 };
 
-/// Connects to `server_url` (`REX_SERVER`), then exchanges hello and welcome.
-/// Blocks until welcomed. Writes go through `buffer`.
-pub fn connect(gpa: std.mem.Allocator, io: std.Io, server_url: []const u8, buffer: []u8) !Client {
+/// Connects to the Rex server at `server_url` and introduces the client as
+/// `identity`. The URL has the form `unix:///path/to/server.sock`, as found
+/// in `REX_SERVER` or returned by `server.url`. Blocks until the server
+/// accepts the client.
+///
+/// Outgoing messages are buffered in `buffer`, which must outlive the
+/// client. The identity must fit in a 512-byte message, or this fails with
+/// `error.WriteFailed`. Call `deinit` to close the connection.
+pub fn connect(gpa: std.mem.Allocator, io: std.Io, server_url: []const u8, identity: Identity, buffer: []u8) !Client {
     var path_buf: [256]u8 = undefined;
     const path = try socketPath(server_url, &path_buf);
     const addr = try net.UnixAddress.init(path);
@@ -99,7 +115,7 @@ pub fn connect(gpa: std.mem.Allocator, io: std.Io, server_url: []const u8, buffe
     try std.json.Stringify.value(.{
         .type = "hello",
         .api_revision = api_revision,
-        .client = .{ .kind = "other", .name = "neorex" },
+        .client = identity,
     }, .{}, &hw);
     try WebSocket.writeFrame(w, io, .text, hw.buffered());
     try w.flush();
@@ -379,7 +395,7 @@ test "live: server.version and an unknown method" {
     const gpa = testing.allocator;
     const url = std.c.getenv("REX_SERVER") orelse return error.SkipZigTest;
     var buf: [4096]u8 = undefined;
-    var c: Client = try .connect(gpa, testing.io, std.mem.span(url), &buf);
+    var c: Client = try .connect(gpa, testing.io, std.mem.span(url), .{ .name = "rex-client-test" }, &buf);
     defer c.deinit(gpa);
     try testing.expect(c.max_message >= 65536);
 
@@ -387,7 +403,7 @@ test "live: server.version and an unknown method" {
     const r = try waitFor(&c, gpa, id);
     try testing.expect(json.getStr(r.result.ok, "rex_version").?.len > 0);
 
-    const bad = try c.request(gpa, "neorex.no_such_method", .{ .x = 1 });
+    const bad = try c.request(gpa, "test.no_such_method", .{ .x = 1 });
     const e = (try waitFor(&c, gpa, bad)).result.err;
     try testing.expectEqualStrings("method_not_found", e.code);
     try testing.expectEqual(@as(i64, 404), e.status);

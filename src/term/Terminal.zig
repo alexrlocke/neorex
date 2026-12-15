@@ -6,7 +6,8 @@ const input = @import("input.zig");
 
 const Terminal = @This();
 
-/// Not necessarily stdin; the daemon will drive panes' terminals.
+/// The terminal's file descriptor. Not necessarily stdin: a program can
+/// also drive a terminal it was handed, such as one passed over a Unix socket.
 fd: std.posix.fd_t,
 /// Settings before raw mode, restored on deinit.
 original: std.posix.termios,

@@ -36,7 +36,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, socket_path: []const u8) !void {
     try loop.addRead(server.socket.handle, token_server);
 
     var rex_buf: [4096]u8 = undefined;
-    var rex_client: rex.Client = try .connect(gpa, io, server_url, &rex_buf);
+    var rex_client: rex.Client = try .connect(gpa, io, server_url, .{ .name = "neorex-debug" }, &rex_buf);
     defer rex_client.deinit(gpa);
     try loop.addRead(rex_client.fd(), token_rex);
     std.debug.print("debug-rex: connected to {s}. Ctrl+C quits.\n", .{server_url});
