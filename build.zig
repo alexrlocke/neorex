@@ -185,7 +185,8 @@ pub fn build(b: *std.Build) void {
     // they depend on the installed Neovim and on runtime/ and test/lua, none
     // of which the build sees: never cached
     run_integration.has_side_effects = true;
-    // the Lua specs (test/lua) run from the repository's root
+    // the Lua specs (test/lua) run from the repository's root, which is how
+    // they find test/lua/helpers.lua
     run_integration.setCwd(b.path("."));
     steps.test_integration.dependOn(&run_integration.step);
 
