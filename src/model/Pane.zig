@@ -67,6 +67,10 @@ pub const Layer = struct {
     /// yet: views until then may show its bounds from before, which aren't
     /// the user's doing.
     bounds_asked: u8 = 0,
+    /// Rex left a terminal size we asked for unanswered: a Rex app owns the
+    /// pane and sizes it itself, so the floats fit its size at once from
+    /// then on, rather than waiting out `layout_wait_ms` on every ask.
+    size_refused: bool = false,
 };
 
 pub const Close = enum {

@@ -311,7 +311,10 @@ fn layoutWaitOver(self: *Daemon) !void {
     for (self.panes.list.items) |*p| if (p.awaiting_layout and p.connected()) {
         p.awaiting_layout = false;
         any = true;
-        if (p.layer != null) try self.refit(p) else try self.sizeWindow(p);
+        if (p.layer) |*l| {
+            l.size_refused = true;
+            try self.refit(p);
+        } else try self.sizeWindow(p);
     };
     if (!any) return;
     try self.nvim_client.flush();
@@ -901,6 +904,7 @@ fn sizeLayer(self: *Daemon, p: *model.Pane, size: [2]u32) !void {
     const current = p.terminal_size orelse return;
     if (std.mem.eql(u32, &current, &size)) return self.refit(p);
     try self.rex_session.resizeTerminal(&p.rex_block.?, size[0], size[1]);
+    if (p.layer.?.size_refused) return self.refit(p);
     p.awaiting_layout = true;
     try self.addTimer(.layout_timer, layout_wait_ms);
 }
