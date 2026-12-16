@@ -1,4 +1,5 @@
-//! Decodes Neovim's redraw events into a `Grid`, a `Palette` or a `Cursor`.
+//! Decodes Neovim's redraw events into a `cells.Grid`, a `cells.Palette` or
+//! a `Cursor`.
 //!
 //! `Grid` and `Palette` are plain data and know nothing about Neovim.
 //! `Cursor` holds Neovim's own cursor state, kept apart from them so the
@@ -11,8 +12,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const msgpack = @import("msgpack");
-const Grid = @import("Grid.zig");
-const Palette = @import("Palette.zig");
+const cells = @import("cells");
 const Cursor = @import("Cursor.zig");
 
 /// Writes the cells of a `grid_line` event into `grid`, from `row`, `col`
@@ -21,7 +21,7 @@ const Cursor = @import("Cursor.zig");
 ///
 /// Each cell is `[text, hl_id, repeat]`, and the last two are optional. A
 /// cell without `hl_id` uses the one before it, and `repeat` defaults to 1.
-pub fn gridLine(grid: *Grid, d: *msgpack.Decoder, row: u32, col: u32) !void {
+pub fn gridLine(grid: *cells.Grid, d: *msgpack.Decoder, row: u32, col: u32) !void {
     if (row >= grid.height) return error.BadMessage;
     const dst = grid.row(row);
     var c = col;
@@ -34,7 +34,7 @@ pub fn gridLine(grid: *Grid, d: *msgpack.Decoder, row: u32, col: u32) !void {
         if (len >= 2) hl = try expectInt(d, u32);
         const repeat: u32 = if (len >= 3) try expectInt(d, u32) else 1;
         for (3..@max(len, 3)) |_| try msgpack.skip(d);
-        const cell: Grid.Cell = .init(text, hl);
+        const cell: cells.Grid.Cell = .init(text, hl);
         for (0..repeat) |_| {
             if (c >= dst.len) return error.BadMessage;
             dst[c] = cell;
@@ -56,7 +56,7 @@ pub const PaletteEvent = enum {
 ///
 /// Returns how many arguments it read. The caller skips any that are left,
 /// so a newer Neovim can add arguments without breaking this.
-pub fn paletteEvent(palette: *Palette, gpa: Allocator, event: PaletteEvent, d: *msgpack.Decoder, len: u32) !u32 {
+pub fn paletteEvent(palette: *cells.Palette, gpa: Allocator, event: PaletteEvent, d: *msgpack.Decoder, len: u32) !u32 {
     switch (event) {
         .hl_attr_define => {
             if (len < 2) return error.BadMessage;
@@ -144,8 +144,8 @@ fn readCursorMode(d: *msgpack.Decoder) !Cursor.Mode {
 
 /// Reads an `rgb_attr` map. Unknown keys are skipped. A `url` is stored in
 /// `palette`, and the highlight refers to it by index.
-fn readAttr(palette: *Palette, gpa: Allocator, d: *msgpack.Decoder) !Palette.Attr {
-    var a: Palette.Attr = .{};
+fn readAttr(palette: *cells.Palette, gpa: Allocator, d: *msgpack.Decoder) !cells.Palette.Attr {
+    var a: cells.Palette.Attr = .{};
     const n = try msgpack.expectMap(d);
     for (0..n) |_| {
         const key = std.meta.stringToEnum(AttrKey, try msgpack.expectStr(d)) orelse {
@@ -189,7 +189,7 @@ fn readAttr(palette: *Palette, gpa: Allocator, d: *msgpack.Decoder) !Palette.Att
 
 /// Reads the palette colors from a `cterm_attr` map into `a`. Its other
 /// keys repeat those in `rgb_attr` and are skipped.
-fn readCtermColors(d: *msgpack.Decoder, a: *Palette.Attr) !void {
+fn readCtermColors(d: *msgpack.Decoder, a: *cells.Palette.Attr) !void {
     const n = try msgpack.expectMap(d);
     for (0..n) |_| {
         const key = try msgpack.expectStr(d);
@@ -251,7 +251,7 @@ fn encode(buf: []u8, comptime f: fn (*Writer) anyerror!void) !msgpack.Decoder {
 }
 
 test "grid_line: hl carries over, repeat repeats" {
-    var g: Grid = .{};
+    var g: cells.Grid = .{};
     defer g.deinit(testing.allocator);
     try g.resize(testing.allocator, 6, 2);
     g.dirty.unsetAll();
@@ -276,7 +276,7 @@ test "grid_line: hl carries over, repeat repeats" {
     }.f);
     try gridLine(&g, &d, 0, 0);
     var text: [64]u8 = undefined;
-    try testing.expectEqualStrings("hello ", Grid.rowText(&g, 0, &text));
+    try testing.expectEqualStrings("hello ", cells.Grid.rowText(&g, 0, &text));
     // "e" carries "h"'s hl, and the untouched last cell keeps 0
     const hls = [_]u32{ 3, 3, 3, 3, 4, 0 };
     for (g.row(0), hls) |c, hl| try testing.expectEqual(hl, c.hl);
@@ -284,7 +284,7 @@ test "grid_line: hl carries over, repeat repeats" {
 }
 
 test "grid_line: wide chars and long clusters" {
-    var g: Grid = .{};
+    var g: cells.Grid = .{};
     defer g.deinit(testing.allocator);
     try g.resize(testing.allocator, 4, 1);
     var buf: [256]u8 = undefined;
@@ -298,7 +298,7 @@ test "grid_line: wide chars and long clusters" {
             try msgpack.writeArrayHeader(w, 1);
             try msgpack.writeStr(w, "");
             try msgpack.writeArrayHeader(w, 1);
-            const long: [Grid.Cell.max_text + 2]u8 = @splat('x');
+            const long: [cells.Grid.Cell.max_text + 2]u8 = @splat('x');
             try msgpack.writeStr(w, &long);
         }
     }.f);
@@ -309,7 +309,7 @@ test "grid_line: wide chars and long clusters" {
 }
 
 test "grid_line past the grid's edge is a bad message" {
-    var g: Grid = .{};
+    var g: cells.Grid = .{};
     defer g.deinit(testing.allocator);
     try g.resize(testing.allocator, 2, 1);
     var buf: [64]u8 = undefined;
@@ -328,7 +328,7 @@ test "grid_line past the grid's edge is a bad message" {
 }
 
 test "hl_attr_define and default colors" {
-    var palette: Palette = .{};
+    var palette: cells.Palette = .{};
     defer palette.deinit(testing.allocator);
     var buf: [256]u8 = undefined;
 
@@ -363,14 +363,14 @@ test "hl_attr_define and default colors" {
     try testing.expectEqual(@as(?u24, 0x112233), a.fg);
     try testing.expectEqual(@as(?u24, null), a.bg);
     try testing.expect(a.bold and !a.italic);
-    try testing.expectEqual(Palette.Attr.Underline.curl, a.underline);
+    try testing.expectEqual(cells.Palette.Attr.Underline.curl, a.underline);
     try testing.expectEqualStrings("https://neovim.io", palette.url(a).?);
     try testing.expectEqual(@as(?[]const u8, null), palette.url(palette.attr(0)));
     try testing.expectEqual(@as(usize, 6), palette.attrs.items.len);
 }
 
 test "hl_attr_define keeps palette indices only without RGB colors" {
-    var palette: Palette = .{};
+    var palette: cells.Palette = .{};
     defer palette.deinit(testing.allocator);
     var buf: [256]u8 = undefined;
     var d = try encode(&buf, struct {

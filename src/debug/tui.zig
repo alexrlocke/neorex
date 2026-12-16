@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const Grids = @import("screen").Grids;
-const render = @import("screen").render;
+const render = @import("cells").render;
 const nvim = @import("nvim");
 
 const term = @import("term");

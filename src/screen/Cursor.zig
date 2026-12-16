@@ -6,7 +6,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const render = @import("render.zig");
+const render = @import("cells").render;
 
 const Cursor = @This();
 

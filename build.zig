@@ -5,15 +5,21 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const strip = b.option(bool, "strip", "Strip debug info from the binary");
 
-    // modules, leaves first; each lists what it may import
-    const rex_mod = b.createModule(.{
+    // The shared modules are for any Rex application. A package that depends
+    // on neorex gets one with `b.dependency("neorex", .{}).module("cells")`.
+    //
+    // Each may import only the others, so that they can move to a repository
+    // of their own. Zig refuses an import a module wasn't given here, and a
+    // relative import outside the module's own directory, so this wiring is
+    // what keeps them apart.
+    const rex_mod = b.addModule("rex", .{
         .root_source_file = b.path("src/rex/main.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
 
-    const term_mod = b.createModule(.{
+    const term_mod = b.addModule("term", .{
         .root_source_file = b.path("src/term/main.zig"),
         .target = target,
         .optimize = optimize,
@@ -21,7 +27,7 @@ pub fn build(b: *std.Build) void {
     });
 
     // a pane's process handing its terminal to another over a Unix socket
-    const handoff_mod = b.createModule(.{
+    const handoff_mod = b.addModule("handoff", .{
         .root_source_file = b.path("src/handoff/main.zig"),
         .target = target,
         .optimize = optimize,
@@ -29,6 +35,14 @@ pub fn build(b: *std.Build) void {
     });
     handoff_mod.addImport("term", term_mod);
 
+    // cell grids and their colors, and drawing them to a terminal
+    const cells_mod = b.addModule("cells", .{
+        .root_source_file = b.path("src/cells/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    // neorex's own modules, leaves first; each lists what it may import
     const msgpack_mod = b.createModule(.{
         .root_source_file = b.path("src/msgpack/main.zig"),
         .target = target,
@@ -42,6 +56,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     screen_mod.addImport("msgpack", msgpack_mod);
+    screen_mod.addImport("cells", cells_mod);
 
     // what windows.lua tells the daemon, as plain data
     const lua_notes_mod = b.createModule(.{
@@ -85,6 +100,7 @@ pub fn build(b: *std.Build) void {
     exe.root_module.addImport("rex", rex_mod);
     exe.root_module.addImport("term", term_mod);
     exe.root_module.addImport("handoff", handoff_mod);
+    exe.root_module.addImport("cells", cells_mod);
     exe.root_module.addImport("msgpack", msgpack_mod);
     exe.root_module.addImport("screen", screen_mod);
     exe.root_module.addImport("nvim", nvim_mod);
@@ -133,6 +149,7 @@ pub fn build(b: *std.Build) void {
         .{ "rex", rex_mod },
         .{ "term", term_mod },
         .{ "handoff", handoff_mod },
+        .{ "cells", cells_mod },
         .{ "msgpack", msgpack_mod },
         .{ "screen", screen_mod },
         .{ "lua_notes", lua_notes_mod },
@@ -170,6 +187,7 @@ pub fn build(b: *std.Build) void {
     });
     integration_mod.addImport("msgpack", msgpack_mod);
     integration_mod.addImport("screen", screen_mod);
+    integration_mod.addImport("cells", cells_mod);
     integration_mod.addImport("nvim", nvim_mod);
     integration_mod.addImport("lua_notes", lua_notes_mod);
     integration_mod.addImport("rex", rex_mod);
@@ -212,6 +230,7 @@ pub fn build(b: *std.Build) void {
     golden_mod.addImport("ghostty-vt", dep.module("ghostty-vt"));
     golden_mod.addImport("msgpack", msgpack_mod);
     golden_mod.addImport("screen", screen_mod);
+    golden_mod.addImport("cells", cells_mod);
     golden_mod.addImport("nvim", nvim_mod);
     golden_mod.addImport("lua_notes", lua_notes_mod);
     golden_mod.addOptions("test_options", test_options);

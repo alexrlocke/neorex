@@ -1,44 +1,63 @@
 //! A rectangle of terminal cells, ready to draw.
 //!
-//! Each cell holds its text and a highlight id. The grid also tracks which
-//! rows changed since the last frame, where the cursor is, and any scrolls
-//! the terminal can repeat instead of redrawing the rows they moved.
+//! Each cell holds its text and a highlight id, which a `Palette` turns into
+//! colors and text attributes. The grid also tracks which rows changed since
+//! the last frame, where the cursor is, and any scrolls the terminal can
+//! repeat instead of redrawing the rows they moved.
+//!
+//! A grid starts empty. Call `resize` to give it a size, write cells through
+//! `row`, and draw it with `render.frame`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const Grid = @This();
 
+/// The number of columns.
 width: u32 = 0,
+/// The number of rows.
 height: u32 = 0,
-/// Row-major, `width * height` cells.
+/// Every cell, one row after another: `width * height` cells in all.
 cells: []Cell = &.{},
-/// Rows changed since the renderer last cleared this.
+/// The rows that changed since the last frame, one bit per row. The
+/// renderer draws these rows and then clears the bits.
 dirty: std.DynamicBitSetUnmanaged = .{},
+/// Where the cursor is, counted from 0 at the top left.
 cursor_row: u32 = 0,
 cursor_col: u32 = 0,
 /// Full-width scrolls since the last frame, for the terminal to repeat.
+/// Only the first `scrolls_len` are in use. Read them with `pendingScrolls`.
 scrolls: [max_scrolls]Scroll = undefined,
 scrolls_len: u8 = 0,
 
 const max_scrolls = 8;
 
-/// Rows `top..bot` moved up by `rows`, down if negative.
+/// Rows `top` up to but not including `bot` moved up by `rows`, or down
+/// if `rows` is negative.
 pub const Scroll = struct { top: u32, bot: u32, rows: i32 };
 
+/// One cell of the grid: the text it shows and the highlight to draw it with.
 pub const Cell = struct {
-    /// One grapheme cluster. Empty for the right half of a wide char.
+    /// One grapheme cluster: a character together with any accents or other
+    /// marks that combine with it. Empty for the right half of a wide
+    /// character, which the left half already covers.
     text: [max_text]u8 = " ".* ++ @as([max_text - 1]u8, @splat(0)),
+    /// The number of bytes of `text` in use.
     len: u8 = 1,
+    /// The highlight id, looked up in a `Palette`. Id 0 is the default.
     hl: u32 = 0,
 
-    /// Longer clusters are stored as U+FFFD.
+    /// The most bytes a cell's text can hold. `init` stores longer text as
+    /// U+FFFD, the replacement character.
     pub const max_text = 31;
 
+    /// The cell's text.
     pub fn str(self: *const Cell) []const u8 {
         return self.text[0..self.len];
     }
 
+    /// A cell showing `text` with highlight `hl`. Text longer than
+    /// `max_text` bytes becomes U+FFFD.
     pub fn init(text: []const u8, hl: u32) Cell {
         var c: Cell = .{ .hl = hl };
         const t = if (text.len <= max_text) text else "\u{fffd}";
@@ -48,6 +67,7 @@ pub const Cell = struct {
     }
 };
 
+/// Frees the grid's memory. `gpa` must be the allocator given to `resize`.
 pub fn deinit(self: *Grid, gpa: Allocator) void {
     gpa.free(self.cells);
     self.dirty.deinit(gpa);
@@ -86,6 +106,8 @@ pub fn resize(self: *Grid, gpa: Allocator, w: u32, h: u32) !void {
     self.cursor_col = @min(self.cursor_col, w -| 1);
 }
 
+/// Blanks every cell and marks every row dirty, so the next frame redraws
+/// the whole grid. Pending scrolls are dropped, since the redraw covers them.
 pub fn clear(self: *Grid) void {
     @memset(self.cells, .{});
     self.dirty.setAll();
@@ -93,8 +115,12 @@ pub fn clear(self: *Grid) void {
 }
 
 /// Moves the cells in rows `top..bot` and columns `left..right` up by
-/// `rows`, or down if `rows` is negative. The rows the move uncovers keep
-/// their old cells until the caller writes new ones.
+/// `rows`, or down if `rows` is negative. Each range includes its start and
+/// stops before its end. The rows the move uncovers keep their old cells
+/// until the caller writes new ones.
+///
+/// The moved rows are either recorded as a scroll for the terminal to
+/// repeat, or marked dirty, so the next frame shows the move either way.
 ///
 /// Returns `error.OutOfBounds` if the region doesn't fit in the grid.
 pub fn scroll(self: *Grid, top: u32, bot: u32, left: u32, right: u32, rows: i64) error{OutOfBounds}!void {
@@ -148,10 +174,12 @@ fn copyRow(self: *Grid, from: u32, to: u32, left: u32, w: u32) void {
 const testing = std.testing;
 const Writer = std.Io.Writer;
 
-/// Row `r` as text, wide-char halves dropped.
-pub fn rowText(g: *const Grid, r: u32, buf: []u8) []const u8 {
+/// The text of row `r`, written into `buf`. The right halves of wide
+/// characters add nothing, so each character appears once. Text that
+/// doesn't fit in `buf` is cut off.
+pub fn rowText(self: *const Grid, r: u32, buf: []u8) []const u8 {
     var w: Writer = .fixed(buf);
-    for (g.row(r)) |c| w.writeAll(c.str()) catch break;
+    for (self.row(r)) |c| w.writeAll(c.str()) catch break;
     return w.buffered();
 }
 

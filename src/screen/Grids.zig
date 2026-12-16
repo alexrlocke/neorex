@@ -6,18 +6,17 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const msgpack = @import("msgpack");
-const Grid = @import("Grid.zig");
-const Palette = @import("Palette.zig");
+const cells = @import("cells");
 const Cursor = @import("Cursor.zig");
 const decode = @import("decode.zig");
 
 const Grids = @This();
 
-grids: std.AutoArrayHashMapUnmanaged(u32, Grid) = .empty,
+grids: std.AutoArrayHashMapUnmanaged(u32, cells.Grid) = .empty,
 /// Windows by grid id.
 wins: std.AutoArrayHashMapUnmanaged(u32, Win) = .empty,
 /// The highlights every grid is drawn with.
-palette: Palette = .{},
+palette: cells.Palette = .{},
 /// Neovim's cursor state: how the cursor looks in each mode, and whether
 /// Neovim is busy.
 cursor: Cursor = .{},
@@ -104,7 +103,7 @@ pub fn terminalOutput(self: *const Grids) []const u8 {
 }
 
 /// Grid `id`, if it exists. Valid until the next `applyRedraw`.
-pub fn get(self: *const Grids, id: u32) ?*Grid {
+pub fn get(self: *const Grids, id: u32) ?*cells.Grid {
     return self.grids.getPtr(id);
 }
 
@@ -380,7 +379,7 @@ fn expectInt(d: *msgpack.Decoder, comptime T: type) !T {
 
 const testing = std.testing;
 const Writer = std.Io.Writer;
-const rowText = Grid.rowText;
+const rowText = cells.Grid.rowText;
 
 /// Builds redraw params from events written by `f`, then applies them.
 fn applyTest(gs: *Grids, comptime f: fn (*Writer) anyerror!void) !bool {
@@ -470,7 +469,7 @@ test "events go to their grids; windows are tracked" {
             try lineEvent(w, 2, 0, 0, "y");
         }
     }.f);
-    try testing.expectEqual(@as(?*Grid, null), gs.get(2));
+    try testing.expectEqual(@as(?*cells.Grid, null), gs.get(2));
     try testing.expectEqual(@as(?u32, null), gs.gridOf(1000));
     try testing.expectEqual(Win.Kind.hidden, gs.winOn(3).?.kind);
 }
