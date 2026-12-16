@@ -7,11 +7,11 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
-const json = @import("json.zig");
-const ids = @import("ids.zig");
-const layout = @import("layout.zig");
+const json = @import("../json.zig");
+const ids = @import("../ids.zig");
+const layout = @import("../layout.zig");
 
-const LayoutTree = @This();
+const Tree = @This();
 
 /// Where a node sits, as fractions of the window: x, y, w, h.
 pub const Rect = layout.Rect;
@@ -58,14 +58,14 @@ layer_id: ?ids.Layer = null,
 root: ?Index = null,
 nodes: std.ArrayList(Node) = .empty,
 
-pub fn deinit(self: *LayoutTree, gpa: Allocator) void {
+pub fn deinit(self: *Tree, gpa: Allocator) void {
     self.nodes.deinit(gpa);
     self.* = undefined;
 }
 
 /// Replaces the mirror with window `window` of a session view. A malformed
 /// layout leaves the tree empty.
-pub fn read(self: *LayoutTree, gpa: Allocator, window: Value) Allocator.Error!void {
+pub fn read(self: *Tree, gpa: Allocator, window: Value) Allocator.Error!void {
     self.nodes.clearRetainingCapacity();
     self.root = null;
     self.window_id = fixed(43, json.getStr(window, "window_id"));
@@ -95,7 +95,7 @@ fn tiledLayer(window: Value) ?Value {
 }
 
 /// Adds layout node `v` and everything under it, parents first.
-fn add(self: *LayoutTree, gpa: Allocator, v: Value) (Allocator.Error || error{Malformed})!Index {
+fn add(self: *Tree, gpa: Allocator, v: Value) (Allocator.Error || error{Malformed})!Index {
     if (v != .object) return error.Malformed;
     const rect = layout.asRect(v.object.get("rect")) orelse return error.Malformed;
     const at: Index = @intCast(self.nodes.items.len);
@@ -129,12 +129,12 @@ fn fixed(comptime n: usize, id: ?[]const u8) ?[n]u8 {
     return s[0..n].*;
 }
 
-pub fn node(self: *const LayoutTree, i: Index) *const Node {
+pub fn node(self: *const Tree, i: Index) *const Node {
     return &self.nodes.items[i];
 }
 
 /// Node `i`'s id, a block's or a split's: what `new_split` takes as an anchor.
-pub fn idOf(self: *const LayoutTree, i: Index) ?[]const u8 {
+pub fn idOf(self: *const Tree, i: Index) ?[]const u8 {
     return switch (self.node(i).kind) {
         .block => |*b| if (b.* != null) &b.*.? else null,
         .split => |*s| if (s.id != null) &s.id.? else null,
@@ -146,7 +146,7 @@ pub fn idOf(self: *const LayoutTree, i: Index) ?[]const u8 {
 /// The smallest node holding every block that `ours.isOurs(block_id)`
 /// claims, or null if the tree holds none. A fixed-size window opens beside it, at the
 /// edge of our blocks, leaving Rex blocks that aren't ours outside.
-pub fn edgeAround(self: *const LayoutTree, ours: anytype) ?Index {
+pub fn edgeAround(self: *const Tree, ours: anytype) ?Index {
     var at = self.root orelse return null;
     const total = self.count(at, ours);
     if (total == 0) return null;
@@ -166,7 +166,7 @@ pub fn edgeAround(self: *const LayoutTree, ours: anytype) ?Index {
     return at;
 }
 
-fn count(self: *const LayoutTree, i: Index, ours: anytype) usize {
+fn count(self: *const Tree, i: Index, ours: anytype) usize {
     return switch (self.node(i).kind) {
         .block => |b| if (b) |id| @intFromBool(ours.isOurs(&id)) else 0,
         .split => |s| self.count(s.before, ours) + self.count(s.after, ours),
@@ -175,7 +175,7 @@ fn count(self: *const LayoutTree, i: Index, ours: anytype) usize {
 
 /// Sets split `i`'s ratio to one we asked Rex for, so another resize before
 /// the next view starts from it. The next view puts back whatever Rex chose.
-pub fn setRatio(self: *LayoutTree, i: Index, ratio: f64) void {
+pub fn setRatio(self: *Tree, i: Index, ratio: f64) void {
     switch (self.nodes.items[i].kind) {
         .split => |*sp| sp.ratio = ratio,
         .block => {},
@@ -195,7 +195,7 @@ pub const Border = struct {
 /// The border beside `block` across `direction`: the innermost split that
 /// way with `block` before it, so its right or bottom edge moves, else the
 /// innermost with `block` after it. Null if no split that way holds it.
-pub fn border(self: *const LayoutTree, block: []const u8, direction: Direction) ?Border {
+pub fn border(self: *const Tree, block: []const u8, direction: Direction) ?Border {
     const id = ids.block(block) catch return null;
     var buf: [64]Step = undefined;
     const path = self.pathTo(id, &buf) orelse return null;
@@ -223,14 +223,14 @@ pub fn border(self: *const LayoutTree, block: []const u8, direction: Direction) 
 const Step = struct { split: Index, side: Side };
 
 /// The splits from the root down to `block`, and which side of each it's on.
-fn pathTo(self: *const LayoutTree, block: ids.Block, buf: []Step) ?[]Step {
+fn pathTo(self: *const Tree, block: ids.Block, buf: []Step) ?[]Step {
     const root = self.root orelse return null;
     var len: usize = 0;
     if (!self.find(root, block, buf, &len)) return null;
     return buf[0..len];
 }
 
-fn find(self: *const LayoutTree, i: Index, block: ids.Block, buf: []Step, len: *usize) bool {
+fn find(self: *const Tree, i: Index, block: ids.Block, buf: []Step, len: *usize) bool {
     switch (self.node(i).kind) {
         .block => |b| return if (b) |id| ids.sameBlock(id, block) else false,
         .split => |sp| {
@@ -247,7 +247,7 @@ fn find(self: *const LayoutTree, i: Index, block: ids.Block, buf: []Step, len: *
 }
 
 /// The block at one end of node `i`: following `before` sides, or `after`.
-fn endBlock(self: *const LayoutTree, i: Index, end: Side) ?ids.Block {
+fn endBlock(self: *const Tree, i: Index, end: Side) ?ids.Block {
     var at = i;
     while (true) switch (self.node(at).kind) {
         .block => |b| return b,
@@ -292,7 +292,7 @@ const row = windowJson(splitJson('a', "horizontal", "0.5", "[0,0,1,1]", blockJso
 
 const Mirror = struct {
     parsed: std.json.Parsed(Value),
-    tree: LayoutTree = .{},
+    tree: Tree = .{},
 
     fn init(text: []const u8) !Mirror {
         var m: Mirror = .{ .parsed = try std.json.parseFromSlice(Value, testing.allocator, text, .{}) };
@@ -402,7 +402,7 @@ test "the edge around our blocks" {
     try testing.expectEqual(@as(?Index, null), t.edgeAround(Ours{ .ends = &.{"9"} }));
 }
 
-fn expectBorder(t: *const LayoutTree, block: []const u8, dir: Direction, split: []const u8, before: []const u8, after: []const u8, side: Side) !void {
+fn expectBorder(t: *const Tree, block: []const u8, dir: Direction, split: []const u8, before: []const u8, after: []const u8, side: Side) !void {
     const b = t.border(block, dir).?;
     try testing.expectEqualStrings(split, t.idOf(b.split).?);
     try testing.expectEqualStrings(before, &b.before_block);

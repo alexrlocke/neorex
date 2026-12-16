@@ -5,7 +5,7 @@ const std = @import("std");
 const net = std.Io.net;
 
 const Forwarder = @import("nvim").Forwarder;
-const PaneView = @import("screen").PaneView;
+const PaneView = @import("nvim_ui").PaneView;
 
 const term = @import("term");
 
@@ -13,7 +13,7 @@ const Surface = @This();
 
 /// Closing it makes the helper exit, and Rex close the pane.
 helper_socket: net.Stream,
-terminal: term.Terminal,
+terminal: term.Tty,
 view: PaneView = .init(0, 0),
 forwarder: Forwarder = .{
     .ctrl_q_quits = false,
@@ -27,7 +27,7 @@ pub fn create(gpa: std.mem.Allocator, helper_socket: net.Stream, tty: std.posix.
     errdefer gpa.destroy(self);
     self.* = .{
         .helper_socket = helper_socket,
-        .terminal = try term.Terminal.init(tty, &self.out_buf),
+        .terminal = try term.Tty.init(tty, &self.out_buf),
     };
     errdefer self.terminal.deinit();
 

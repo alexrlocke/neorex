@@ -19,7 +19,7 @@ urls: std.ArrayList([]u8) = .empty,
 /// null too, the terminal's own default colors show.
 default_fg: ?u24 = null,
 default_bg: ?u24 = null,
-default_sp: ?u24 = null,
+default_underline_color: ?u24 = null,
 /// The highlights `blendOver` made this frame. `clearBlends` empties it.
 blended: [max_blended]Blended = undefined,
 blended_len: u16 = 0,
@@ -37,12 +37,12 @@ pub const Attr = struct {
     /// The text, background and underline colors, as 0xRRGGBB.
     fg: ?u24 = null,
     bg: ?u24 = null,
-    sp: ?u24 = null,
+    underline_color: ?u24 = null,
     /// Colors from the terminal's own palette, by index. The renderer uses
     /// one only when the matching RGB color is null, so the text follows
     /// the terminal's theme.
-    fg_idx: ?u8 = null,
-    bg_idx: ?u8 = null,
+    fg_index: ?u8 = null,
+    bg_index: ?u8 = null,
     bold: bool = false,
     italic: bool = false,
     reverse: bool = false,
@@ -71,14 +71,14 @@ pub fn deinit(self: *Palette, gpa: Allocator) void {
     self.* = undefined;
 }
 
-/// The highlight with id `hl`. An id that was never defined gives the
+/// The highlight with id `id`. An id that was never defined gives the
 /// default highlight.
-pub fn attr(self: *const Palette, hl: u32) Attr {
-    if (hl >= blend_base) {
-        const i = hl - blend_base;
+pub fn attr(self: *const Palette, id: u32) Attr {
+    if (id >= blend_base) {
+        const i = id - blend_base;
         return if (i < self.blended_len) self.blended[i].attr else .{};
     }
-    return if (hl < self.attrs.items.len) self.attrs.items[hl] else .{};
+    return if (id < self.attrs.items.len) self.attrs.items[id] else .{};
 }
 
 /// Sets highlight `id` to `value`, replacing any earlier one. Ids below
@@ -125,7 +125,7 @@ pub fn blendOver(self: *Palette, front: u32, back: u32, through: bool) u32 {
     if (through) {
         a = b;
         a.fg = mix(f.blend, b.fg orelse self.default_fg orelse return front, fbg);
-        if (b.sp) |sp| a.sp = mix(f.blend, sp, fbg);
+        if (b.underline_color) |c| a.underline_color = mix(f.blend, c, fbg);
     }
     a.bg = if (bbg) |bg| mix(f.blend, bg, fbg) else null;
     a.blend = 0;

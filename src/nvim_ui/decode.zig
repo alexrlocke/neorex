@@ -1,4 +1,4 @@
-//! Decodes Neovim's redraw events into a `cells.Grid`, a `cells.Palette` or
+//! Decodes Neovim's redraw events into a `screen.Grid`, a `screen.Palette` or
 //! a `Cursor`.
 //!
 //! `Grid` and `Palette` are plain data and know nothing about Neovim.
@@ -12,7 +12,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const msgpack = @import("msgpack");
-const cells = @import("cells");
+const screen = @import("screen");
 const Cursor = @import("Cursor.zig");
 
 /// Writes the cells of a `grid_line` event into `grid`, from `row`, `col`
@@ -21,7 +21,7 @@ const Cursor = @import("Cursor.zig");
 ///
 /// Each cell is `[text, hl_id, repeat]`, and the last two are optional. A
 /// cell without `hl_id` uses the one before it, and `repeat` defaults to 1.
-pub fn gridLine(grid: *cells.Grid, d: *msgpack.Decoder, row: u32, col: u32) !void {
+pub fn gridLine(grid: *screen.Grid, d: *msgpack.Decoder, row: u32, col: u32) !void {
     if (row >= grid.height) return error.BadMessage;
     const dst = grid.row(row);
     var c = col;
@@ -34,7 +34,7 @@ pub fn gridLine(grid: *cells.Grid, d: *msgpack.Decoder, row: u32, col: u32) !voi
         if (len >= 2) hl = try expectInt(d, u32);
         const repeat: u32 = if (len >= 3) try expectInt(d, u32) else 1;
         for (3..@max(len, 3)) |_| try msgpack.skip(d);
-        const cell: cells.Grid.Cell = .init(text, hl);
+        const cell: screen.Grid.Cell = .init(text, hl);
         for (0..repeat) |_| {
             if (c >= dst.len) return error.BadMessage;
             dst[c] = cell;
@@ -56,7 +56,7 @@ pub const PaletteEvent = enum {
 ///
 /// Returns how many arguments it read. The caller skips any that are left,
 /// so a newer Neovim can add arguments without breaking this.
-pub fn paletteEvent(palette: *cells.Palette, gpa: Allocator, event: PaletteEvent, d: *msgpack.Decoder, len: u32) !u32 {
+pub fn paletteEvent(palette: *screen.Palette, gpa: Allocator, event: PaletteEvent, d: *msgpack.Decoder, len: u32) !u32 {
     switch (event) {
         .hl_attr_define => {
             if (len < 2) return error.BadMessage;
@@ -66,9 +66,9 @@ pub fn paletteEvent(palette: *cells.Palette, gpa: Allocator, event: PaletteEvent
             // A highlight with an RGB color belongs to an RGB colorscheme,
             // whose palette indices are only for 256-color terminals: the
             // default Visual is an RGB background with ctermfg=0 (black).
-            if (a.fg != null or a.bg != null or a.sp != null) {
-                a.fg_idx = null;
-                a.bg_idx = null;
+            if (a.fg != null or a.bg != null or a.underline_color != null) {
+                a.fg_index = null;
+                a.bg_index = null;
             }
             try palette.define(gpa, id, a);
             return if (len >= 3) 3 else 2;
@@ -77,7 +77,7 @@ pub fn paletteEvent(palette: *cells.Palette, gpa: Allocator, event: PaletteEvent
             if (len < 3) return error.BadMessage;
             palette.default_fg = try expectColor(d);
             palette.default_bg = try expectColor(d);
-            palette.default_sp = try expectColor(d);
+            palette.default_underline_color = try expectColor(d);
             return 3;
         },
     }
@@ -144,8 +144,8 @@ fn readCursorMode(d: *msgpack.Decoder) !Cursor.Mode {
 
 /// Reads an `rgb_attr` map. Unknown keys are skipped. A `url` is stored in
 /// `palette`, and the highlight refers to it by index.
-fn readAttr(palette: *cells.Palette, gpa: Allocator, d: *msgpack.Decoder) !cells.Palette.Attr {
-    var a: cells.Palette.Attr = .{};
+fn readAttr(palette: *screen.Palette, gpa: Allocator, d: *msgpack.Decoder) !screen.Palette.Attr {
+    var a: screen.Palette.Attr = .{};
     const n = try msgpack.expectMap(d);
     for (0..n) |_| {
         const key = std.meta.stringToEnum(AttrKey, try msgpack.expectStr(d)) orelse {
@@ -155,7 +155,7 @@ fn readAttr(palette: *cells.Palette, gpa: Allocator, d: *msgpack.Decoder) !cells
         switch (key) {
             .foreground => a.fg = try expectColor(d),
             .background => a.bg = try expectColor(d),
-            .special => a.sp = try expectColor(d),
+            .special => a.underline_color = try expectColor(d),
             .blend => a.blend = std.math.cast(u8, try msgpack.expectInt(d)) orelse return error.BadMessage,
             .bold => a.bold = try msgpack.expectBool(d),
             .italic => a.italic = try msgpack.expectBool(d),
@@ -189,14 +189,14 @@ fn readAttr(palette: *cells.Palette, gpa: Allocator, d: *msgpack.Decoder) !cells
 
 /// Reads the palette colors from a `cterm_attr` map into `a`. Its other
 /// keys repeat those in `rgb_attr` and are skipped.
-fn readCtermColors(d: *msgpack.Decoder, a: *cells.Palette.Attr) !void {
+fn readCtermColors(d: *msgpack.Decoder, a: *screen.Palette.Attr) !void {
     const n = try msgpack.expectMap(d);
     for (0..n) |_| {
         const key = try msgpack.expectStr(d);
         const idx = if (std.mem.eql(u8, key, "foreground"))
-            &a.fg_idx
+            &a.fg_index
         else if (std.mem.eql(u8, key, "background"))
-            &a.bg_idx
+            &a.bg_index
         else {
             try msgpack.skip(d);
             continue;
@@ -251,7 +251,7 @@ fn encode(buf: []u8, comptime f: fn (*Writer) anyerror!void) !msgpack.Decoder {
 }
 
 test "grid_line: hl carries over, repeat repeats" {
-    var g: cells.Grid = .{};
+    var g: screen.Grid = .{};
     defer g.deinit(testing.allocator);
     try g.resize(testing.allocator, 6, 2);
     g.dirty.unsetAll();
@@ -276,15 +276,15 @@ test "grid_line: hl carries over, repeat repeats" {
     }.f);
     try gridLine(&g, &d, 0, 0);
     var text: [64]u8 = undefined;
-    try testing.expectEqualStrings("hello ", cells.Grid.rowText(&g, 0, &text));
+    try testing.expectEqualStrings("hello ", screen.Grid.rowText(&g, 0, &text));
     // "e" carries "h"'s hl, and the untouched last cell keeps 0
     const hls = [_]u32{ 3, 3, 3, 3, 4, 0 };
-    for (g.row(0), hls) |c, hl| try testing.expectEqual(hl, c.hl);
+    for (g.row(0), hls) |c, hl| try testing.expectEqual(hl, c.highlight);
     try testing.expect(g.dirty.isSet(0) and !g.dirty.isSet(1));
 }
 
 test "grid_line: wide chars and long clusters" {
-    var g: cells.Grid = .{};
+    var g: screen.Grid = .{};
     defer g.deinit(testing.allocator);
     try g.resize(testing.allocator, 4, 1);
     var buf: [256]u8 = undefined;
@@ -298,18 +298,18 @@ test "grid_line: wide chars and long clusters" {
             try msgpack.writeArrayHeader(w, 1);
             try msgpack.writeStr(w, "");
             try msgpack.writeArrayHeader(w, 1);
-            const long: [cells.Grid.Cell.max_text + 2]u8 = @splat('x');
+            const long: [screen.Grid.Cell.max_len + 2]u8 = @splat('x');
             try msgpack.writeStr(w, &long);
         }
     }.f);
     try gridLine(&g, &d, 0, 0);
-    try testing.expectEqualStrings("界", g.row(0)[0].str());
-    try testing.expectEqualStrings("", g.row(0)[1].str());
-    try testing.expectEqualStrings("\u{fffd}", g.row(0)[2].str());
+    try testing.expectEqualStrings("界", g.row(0)[0].text());
+    try testing.expectEqualStrings("", g.row(0)[1].text());
+    try testing.expectEqualStrings("\u{fffd}", g.row(0)[2].text());
 }
 
 test "grid_line past the grid's edge is a bad message" {
-    var g: cells.Grid = .{};
+    var g: screen.Grid = .{};
     defer g.deinit(testing.allocator);
     try g.resize(testing.allocator, 2, 1);
     var buf: [64]u8 = undefined;
@@ -328,7 +328,7 @@ test "grid_line past the grid's edge is a bad message" {
 }
 
 test "hl_attr_define and default colors" {
-    var palette: cells.Palette = .{};
+    var palette: screen.Palette = .{};
     defer palette.deinit(testing.allocator);
     var buf: [256]u8 = undefined;
 
@@ -340,7 +340,7 @@ test "hl_attr_define and default colors" {
     }.f);
     try testing.expectEqual(@as(u32, 3), try paletteEvent(&palette, testing.allocator, .default_colors_set, &colors, 5));
     try testing.expectEqual(@as(?u24, 0xffffff), palette.default_fg);
-    try testing.expectEqual(@as(?u24, null), palette.default_sp);
+    try testing.expectEqual(@as(?u24, null), palette.default_underline_color);
 
     // [5, {fg, bold, undercurl, url}, {}, []]
     var define = try encode(&buf, struct {
@@ -363,14 +363,14 @@ test "hl_attr_define and default colors" {
     try testing.expectEqual(@as(?u24, 0x112233), a.fg);
     try testing.expectEqual(@as(?u24, null), a.bg);
     try testing.expect(a.bold and !a.italic);
-    try testing.expectEqual(cells.Palette.Attr.Underline.curl, a.underline);
+    try testing.expectEqual(screen.Palette.Attr.Underline.curl, a.underline);
     try testing.expectEqualStrings("https://neovim.io", palette.url(a).?);
     try testing.expectEqual(@as(?[]const u8, null), palette.url(palette.attr(0)));
     try testing.expectEqual(@as(usize, 6), palette.attrs.items.len);
 }
 
 test "hl_attr_define keeps palette indices only without RGB colors" {
-    var palette: cells.Palette = .{};
+    var palette: screen.Palette = .{};
     defer palette.deinit(testing.allocator);
     var buf: [256]u8 = undefined;
     var d = try encode(&buf, struct {
@@ -396,13 +396,13 @@ test "hl_attr_define keeps palette indices only without RGB colors" {
     _ = try paletteEvent(&palette, testing.allocator, .hl_attr_define, &d, 3);
     _ = try paletteEvent(&palette, testing.allocator, .hl_attr_define, &d, 3);
     const only = palette.attr(1);
-    try testing.expectEqual(@as(?u8, 4), only.fg_idx);
-    try testing.expectEqual(@as(?u8, 9), only.bg_idx);
+    try testing.expectEqual(@as(?u8, 4), only.fg_index);
+    try testing.expectEqual(@as(?u8, 9), only.bg_index);
     // like the default Visual: an RGB background, and ctermfg only for
     // 256-color terminals
     const mixed = palette.attr(2);
-    try testing.expectEqual(@as(?u8, null), mixed.fg_idx);
-    try testing.expectEqual(@as(?u8, null), mixed.bg_idx);
+    try testing.expectEqual(@as(?u8, null), mixed.fg_index);
+    try testing.expectEqual(@as(?u8, null), mixed.bg_index);
     try testing.expectEqual(@as(?u24, 0x112233), mixed.bg);
 }
 

@@ -3,7 +3,7 @@
 // user); it lives here only because SIGWINCH is the signal we care about.
 
 pub const input = @import("input.zig");
-pub const Terminal = @import("Terminal.zig");
+pub const Tty = @import("Tty.zig");
 pub const Signals = @import("Signals.zig");
 pub const modes = @import("modes.zig");
 

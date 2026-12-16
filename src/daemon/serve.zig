@@ -91,7 +91,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, base: []const u8, nvim_args: []co
     // Neovim makes its socket a moment after it starts. Keep trying for up
     // to 2 s, but stop as soon as Neovim exits.
     var nvim_client = for (0..200) |_| {
-        if (nvim.Nvim.connect(io, nvim_sock, &nvim_buf)) |client| break client else |_| {}
+        if (nvim.Client.connect(io, nvim_sock, &nvim_buf)) |client| break client else |_| {}
         var wait_status: c_int = 0;
         if (std.c.waitpid(child.id.?, &wait_status, std.c.W.NOHANG) > 0) {
             nvim_running = false;

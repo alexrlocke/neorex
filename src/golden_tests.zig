@@ -3,8 +3,8 @@
 
 const std = @import("std");
 const vt = @import("ghostty-vt");
-const cells = @import("cells");
-const Grids = @import("screen").Grids;
+const screen = @import("screen");
+const Grids = @import("nvim_ui").Grids;
 const nvim = @import("nvim");
 
 const msgpack = @import("msgpack");
@@ -56,7 +56,7 @@ fn pick(c: ?u24, idx: ?u8, default: ?u24) ?u32 {
     return if (default) |v| v else null;
 }
 
-fn gridLook(g: *const cells.Palette, hl: u32) Look {
+fn gridLook(g: *const screen.Palette, hl: u32) Look {
     const a = g.attr(hl);
     const underline: u3 = switch (a.underline) {
         .none => 0,
@@ -67,9 +67,9 @@ fn gridLook(g: *const cells.Palette, hl: u32) Look {
         .dashed => 5,
     };
     return .{
-        .fg = pick(a.fg, a.fg_idx, g.default_fg),
-        .bg = pick(a.bg, a.bg_idx, g.default_bg),
-        .ul_color = if (underline != 0) pick(a.sp, null, g.default_sp) else null,
+        .fg = pick(a.fg, a.fg_index, g.default_fg),
+        .bg = pick(a.bg, a.bg_index, g.default_bg),
+        .ul_color = if (underline != 0) pick(a.underline_color, null, g.default_underline_color) else null,
         .underline = underline,
         .bold = a.bold,
         .italic = a.italic,
@@ -121,23 +121,23 @@ fn rgb(v: anytype) u24 {
 
 /// Fails if Ghostty's screen differs from the grid anywhere, or the cursor
 /// isn't `cursor`.
-fn expectScreen(t: *vt.Terminal, g: *const cells.Grid, palette: *const cells.Palette, cursor: cells.render.Cursor) !void {
+fn expectScreen(t: *vt.Terminal, g: *const screen.Grid, palette: *const screen.Palette, cursor: screen.render.Cursor) !void {
     try expectRows(t, g, palette, 0, 0, g.height, g.width);
     try expectCursor(t, cursor);
 }
 
 /// Grid rows `first..first + n`, cut at `cols`, must show at terminal rows
 /// from `top`.
-fn expectRows(t: *vt.Terminal, g: *const cells.Grid, palette: *const cells.Palette, first: u32, top: u32, n: u32, cols: u32) !void {
-    const screen = t.screens.active;
+fn expectRows(t: *vt.Terminal, g: *const screen.Grid, palette: *const screen.Palette, first: u32, top: u32, n: u32, cols: u32) !void {
+    const active = t.screens.active;
     for (0..n) |i| for (0..@min(g.width, cols)) |c| {
         const r: u32 = @intCast(first + i);
         const cell = g.row(r)[c];
-        const pc = screen.pages.getCell(.{ .active = .{ .x = @intCast(c), .y = @intCast(top + i) } }) orelse return error.NoCell;
+        const pc = active.pages.getCell(.{ .active = .{ .x = @intCast(c), .y = @intCast(top + i) } }) orelse return error.NoCell;
         // a wide char cut at the edge is drawn as a blank
         const cut = c + 1 == cols and c + 1 < g.width and g.row(r)[c + 1].len == 0;
-        expectCell(pc, palette, if (cut) .init(" ", cell.hl) else cell) catch |err| {
-            std.debug.print("golden: grid row {d} col {d} ({s}) at terminal row {d}: {t}\n", .{ r, c, cell.str(), top + i, err });
+        expectCell(pc, palette, if (cut) .init(" ", cell.highlight) else cell) catch |err| {
+            std.debug.print("golden: grid row {d} col {d} ({s}) at terminal row {d}: {t}\n", .{ r, c, cell.text(), top + i, err });
             try dump(t, g);
             return err;
         };
@@ -147,29 +147,29 @@ fn expectRows(t: *vt.Terminal, g: *const cells.Grid, palette: *const cells.Palet
 /// Fails unless the terminal's cursor matches `want`: in the same cell,
 /// shown only if `want` is visible, and in its shape and blink if it has a
 /// shape. A null `want` means the cursor must be hidden.
-fn expectCursor(t: *vt.Terminal, want: ?cells.render.Cursor) !void {
-    const screen = t.screens.active;
+fn expectCursor(t: *vt.Terminal, want: ?screen.render.Cursor) !void {
+    const active = t.screens.active;
     const c = want orelse {
         if (t.modes.get(.cursor_visible)) return error.CursorVisibility;
         return;
     };
-    if (screen.cursor.y != c.row or screen.cursor.x != c.col) {
-        std.debug.print("golden: cursor at {d},{d}, want {d},{d}\n", .{ screen.cursor.y, screen.cursor.x, c.row, c.col });
+    if (active.cursor.y != c.row or active.cursor.x != c.col) {
+        std.debug.print("golden: cursor at {d},{d}, want {d},{d}\n", .{ active.cursor.y, active.cursor.x, c.row, c.col });
         return error.CursorMismatch;
     }
     if (t.modes.get(.cursor_visible) != c.visible) return error.CursorVisibility;
     if (c.shape) |s| {
-        const shape: @TypeOf(screen.cursor.cursor_style) = switch (s) {
+        const shape: @TypeOf(active.cursor.cursor_style) = switch (s) {
             .block => .block,
             .underline => .underline,
             .bar => .bar,
         };
-        if (screen.cursor.cursor_style != shape) return error.CursorShape;
+        if (active.cursor.cursor_style != shape) return error.CursorShape;
         if (t.modes.get(.cursor_blinking) != c.blink) return error.CursorBlink;
     }
 }
 
-fn expectCell(pc: anytype, palette: *const cells.Palette, cell: cells.Grid.Cell) !void {
+fn expectCell(pc: anytype, palette: *const screen.Palette, cell: screen.Grid.Cell) !void {
     if (cell.len == 0) {
         if (pc.cell.wide != .spacer_tail) return error.WantSpacer;
         return;
@@ -177,11 +177,11 @@ fn expectCell(pc: anytype, palette: *const cells.Palette, cell: cells.Grid.Cell)
     if (pc.cell.wide == .spacer_tail) return error.UnwantedSpacer;
 
     // text: Ghostty keeps a cluster's first codepoint in the cell
-    var want: [cells.Grid.Cell.max_text]u21 = undefined;
+    var want: [screen.Grid.Cell.max_len]u21 = undefined;
     var n: usize = 0;
-    var it = (try std.unicode.Utf8View.init(cell.str())).iterator();
+    var it = (try std.unicode.Utf8View.init(cell.text())).iterator();
     while (it.nextCodepoint()) |cp| : (n += 1) want[n] = cp;
-    var got: [cells.Grid.Cell.max_text]u21 = undefined;
+    var got: [screen.Grid.Cell.max_len]u21 = undefined;
     var m: usize = 1;
     got[0] = pc.cell.codepoint();
     if (got[0] == 0) got[0] = ' ';
@@ -191,7 +191,7 @@ fn expectCell(pc: anytype, palette: *const cells.Palette, cell: cells.Grid.Cell)
     };
     if (!std.mem.eql(u21, want[0..n], got[0..m])) return error.TextMismatch;
 
-    var expected = gridLook(palette, cell.hl);
+    var expected = gridLook(palette, cell.highlight);
     var actual = try termLook(pc);
     if (n == 1 and want[0] == ' ') {
         expected = expected.blank();
@@ -203,7 +203,7 @@ fn expectCell(pc: anytype, palette: *const cells.Palette, cell: cells.Grid.Cell)
     }
     // a blank has nothing to click
     if (n == 1 and want[0] == ' ') return;
-    const want_link = palette.url(palette.attr(cell.hl));
+    const want_link = palette.url(palette.attr(cell.highlight));
     const got_link = termLink(pc);
     if (want_link == null and got_link == null) return;
     if (want_link == null or got_link == null or !std.mem.eql(u8, want_link.?, got_link.?)) {
@@ -220,22 +220,22 @@ fn termLink(pc: anytype) ?[]const u8 {
     return page.hyperlink_set.get(page.memory, id).uri.slice(page.memory);
 }
 
-fn dump(t: *vt.Terminal, g: *const cells.Grid) !void {
+fn dump(t: *vt.Terminal, g: *const screen.Grid) !void {
     const s = try t.plainString(gpa);
     defer gpa.free(s);
     std.debug.print("ghostty:\n{s}\ngrid:\n", .{s});
     for (0..g.height) |r| {
-        for (g.row(@intCast(r))) |c| std.debug.print("{s}", .{c.str()});
+        for (g.row(@intCast(r))) |c| std.debug.print("{s}", .{c.text()});
         std.debug.print("\n", .{});
     }
 }
 
 /// Renders a frame of `g` with `cursor` into `t`, then checks them against
 /// each other.
-fn check(t: *vt.Terminal, g: *cells.Grid, palette: *const cells.Palette, cursor: cells.render.Cursor) !void {
+fn check(t: *vt.Terminal, g: *screen.Grid, palette: *const screen.Palette, cursor: screen.render.Cursor) !void {
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    try cells.render.frame(g, palette, cursor, &out.writer);
+    try screen.render.frame(g, palette, cursor, &out.writer);
     feed(t, out.written());
     try expectScreen(t, g, palette, cursor);
 }
@@ -253,9 +253,9 @@ fn testTerminal(cols: u16, rows: u16) !vt.Terminal {
 test "styles, wide chars and blanks" {
     var t = try testTerminal(8, 3);
     defer t.deinit(gpa);
-    var palette: cells.Palette = .{ .default_fg = 0xeeeeee, .default_bg = 0x111111 };
+    var palette: screen.Palette = .{ .default_fg = 0xeeeeee, .default_bg = 0x111111 };
     defer palette.deinit(gpa);
-    var g: cells.Grid = .{};
+    var g: screen.Grid = .{};
     defer g.deinit(gpa);
     try g.resize(gpa, 8, 3);
     try palette.attrs.appendSlice(gpa, &.{
@@ -263,7 +263,7 @@ test "styles, wide chars and blanks" {
         .{ .bold = true, .fg = 0xff0000 },
         .{ .bg = 0x0000ff },
         .{ .reverse = true },
-        .{ .underline = .curl, .sp = 0x00ff00, .italic = true },
+        .{ .underline = .curl, .underline_color = 0x00ff00, .italic = true },
         .{ .strikethrough = true, .overline = true, .dim = true },
     });
     const text = [_]struct { []const u8, u32 }{
@@ -291,9 +291,9 @@ test "styles, wide chars and blanks" {
 test "links cover their text and nothing drawn after" {
     var t = try testTerminal(8, 2);
     defer t.deinit(gpa);
-    var palette: cells.Palette = .{ .default_fg = 0xeeeeee, .default_bg = 0x111111 };
+    var palette: screen.Palette = .{ .default_fg = 0xeeeeee, .default_bg = 0x111111 };
     defer palette.deinit(gpa);
-    var g: cells.Grid = .{};
+    var g: screen.Grid = .{};
     defer g.deinit(gpa);
     try g.resize(gpa, 8, 2);
     try palette.urls.appendSlice(gpa, &.{ try gpa.dupe(u8, "file:///a.html"), try gpa.dupe(u8, "https://b.example") });
@@ -378,7 +378,7 @@ test "live neovim session" {
 const Stats = struct { frames: usize = 0, scrolls: usize = 0, bar_cursor: usize = 0 };
 
 /// Applies redraws until Neovim goes quiet, checking every frame.
-fn settle(nvim_client: *nvim.Nvim, t: *vt.Terminal, gs: *Grids, stats: *Stats) !void {
+fn settle(nvim_client: *nvim.Client, t: *vt.Terminal, gs: *Grids, stats: *Stats) !void {
     while (true) {
         var fds = [_]std.c.pollfd{.{ .fd = nvim_client.readFd(), .events = std.c.POLL.IN, .revents = 0 }};
         if (std.c.poll(&fds, 1, 150) <= 0) return;
@@ -400,7 +400,7 @@ fn settle(nvim_client: *nvim.Nvim, t: *vt.Terminal, gs: *Grids, stats: *Stats) !
     }
 }
 
-const PaneView = @import("screen").PaneView;
+const PaneView = @import("nvim_ui").PaneView;
 
 /// A pane for the multigrid test: what it shows and Ghostty's screen of it.
 const TestPane = struct {
@@ -411,7 +411,7 @@ const TestPane = struct {
 
 /// Neovim with windows.lua, two panes, and the daemon's part played here.
 const Multi = struct {
-    nvim_client: nvim.Nvim,
+    nvim_client: nvim.Client,
     gs: Grids = .{},
     panes: [2]TestPane,
     current: i64 = 0,
@@ -523,7 +523,7 @@ const Multi = struct {
         }
 
         // the cursor shows on its grid only, or on the messages of the focused pane
-        var want: ?cells.render.Cursor = null;
+        var want: ?screen.render.Cursor = null;
         if (grid) |id| if (m.gs.cursor_grid == id) {
             const g = m.gs.get(id).?;
             if (g.cursor_row < grid_rows) want = .{ .row = g.cursor_row, .col = g.cursor_col };
@@ -548,10 +548,10 @@ const Multi = struct {
 
 /// Grid `g` with `placed` floats laid over it, cell by cell, as wide as
 /// the floats reach within `cols`.
-fn overlay(gs: *const Grids, g: *const cells.Grid, placed: []const Grids.Placed, rows: u32, cols: u32) !cells.Grid {
+fn overlay(gs: *const Grids, g: *const screen.Grid, placed: []const Grids.Placed, rows: u32, cols: u32) !screen.Grid {
     var width = g.width;
     for (placed) |f| width = @max(width, @as(u32, @intCast(std.math.clamp(f.col + @as(i32, @intCast(gs.get(f.grid).?.width)), 0, @as(i32, @intCast(cols))))));
-    var out: cells.Grid = .{};
+    var out: screen.Grid = .{};
     try out.resize(gpa, width, g.height);
     for (0..g.height) |r| @memcpy(out.cells[r * width ..][0..g.width], g.row(@intCast(r)));
     for (placed) |f| {
@@ -563,10 +563,10 @@ fn overlay(gs: *const Grids, g: *const cells.Grid, placed: []const Grids.Placed,
             const line = out.cells[@as(usize, @intCast(r)) * width ..][0..width];
             const x: usize = @intCast(c);
             // half a wide char under the float's edge shows as a blank
-            if (fc == 0 and x > 0 and line[x].len == 0) line[x - 1] = .{ .hl = line[x - 1].hl };
+            if (fc == 0 and x > 0 and line[x].len == 0) line[x - 1] = .{ .highlight = line[x - 1].highlight };
             line[x] = fg.row(@intCast(fr))[fc];
-            if (fc == 0 and line[x].len == 0) line[x] = .{ .hl = line[x].hl };
-            if (fc + 1 == fg.width and x + 1 < width and line[x + 1].len == 0) line[x + 1] = .{ .hl = line[x + 1].hl };
+            if (fc == 0 and line[x].len == 0) line[x] = .{ .highlight = line[x].highlight };
+            if (fc + 1 == fg.width and x + 1 < width and line[x + 1].len == 0) line[x + 1] = .{ .highlight = line[x + 1].highlight };
         };
     }
     return out;

@@ -4,7 +4,7 @@
 
 const std = @import("std");
 const ids = @import("rex").ids;
-const FloatGroups = @import("screen").FloatGroups;
+const FloatGroups = @import("nvim_ui").FloatGroups;
 
 const Pane = @This();
 

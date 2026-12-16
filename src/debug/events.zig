@@ -15,7 +15,7 @@ const modes_off = term.input.kitty_pop ++ "\x1b[?1004l\x1b[?2004l";
 /// Runs `nvim --embed` plus `nvim_args`.
 pub fn run(gpa: std.mem.Allocator, io: std.Io, nvim_args: []const []const u8) !void {
     var out_buf: [16 * 1024]u8 = undefined;
-    var terminal = try term.Terminal.init(std.posix.STDIN_FILENO, &out_buf);
+    var terminal = try term.Tty.init(std.posix.STDIN_FILENO, &out_buf);
     defer terminal.deinit();
 
     var signals = try term.Signals.init(&.{.WINCH});
@@ -32,7 +32,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, nvim_args: []const []const u8) !v
     try argv.appendSlice(gpa, nvim_args);
 
     var nvim_buf: [4096]u8 = undefined;
-    var nvim_client = try nvim.Nvim.spawn(io, argv.items, &nvim_buf);
+    var nvim_client = try nvim.Client.spawn(io, argv.items, &nvim_buf);
     defer nvim_client.deinit(gpa);
 
     const ws = try terminal.size();
@@ -84,7 +84,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, nvim_args: []const []const u8) !v
 }
 
 /// One line per redraw event; errors and other messages in brief.
-fn printMessage(nvim_client: *nvim.Nvim, out: *Writer, msg: nvim.rpc.Message) !void {
+fn printMessage(nvim_client: *nvim.Client, out: *Writer, msg: nvim.rpc.Message) !void {
     switch (msg) {
         .response => |r| if (r.err) |e| {
             try out.writeAll("error: ");

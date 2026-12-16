@@ -2,8 +2,8 @@
 //! grid and renderer. Ctrl+Q or :q quits.
 
 const std = @import("std");
-const Grids = @import("screen").Grids;
-const render = @import("cells").render;
+const Grids = @import("nvim_ui").Grids;
+const render = @import("screen").render;
 const nvim = @import("nvim");
 
 const term = @import("term");
@@ -11,7 +11,7 @@ const term = @import("term");
 /// Runs `nvim --embed` plus `nvim_args`.
 pub fn run(gpa: std.mem.Allocator, io: std.Io, nvim_args: []const []const u8) !void {
     var out_buf: [64 * 1024]u8 = undefined;
-    var terminal = try term.Terminal.init(std.posix.STDIN_FILENO, &out_buf);
+    var terminal = try term.Tty.init(std.posix.STDIN_FILENO, &out_buf);
     defer terminal.deinit();
 
     var signals = try term.Signals.init(&.{.WINCH});
@@ -29,7 +29,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, nvim_args: []const []const u8) !v
     try argv.appendSlice(gpa, nvim_args);
 
     var nvim_buf: [4096]u8 = undefined;
-    var nvim_client = try nvim.Nvim.spawn(io, argv.items, &nvim_buf);
+    var nvim_client = try nvim.Client.spawn(io, argv.items, &nvim_buf);
     defer nvim_client.deinit(gpa);
 
     // without ext_multigrid everything is grid 1

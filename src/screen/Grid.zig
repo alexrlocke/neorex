@@ -32,36 +32,36 @@ scrolls_len: u8 = 0,
 
 const max_scrolls = 8;
 
-/// Rows `top` up to but not including `bot` moved up by `rows`, or down
+/// Rows `top` up to but not including `bottom` moved up by `rows`, or down
 /// if `rows` is negative.
-pub const Scroll = struct { top: u32, bot: u32, rows: i32 };
+pub const Scroll = struct { top: u32, bottom: u32, rows: i32 };
 
 /// One cell of the grid: the text it shows and the highlight to draw it with.
 pub const Cell = struct {
-    /// One grapheme cluster: a character together with any accents or other
-    /// marks that combine with it. Empty for the right half of a wide
-    /// character, which the left half already covers.
-    text: [max_text]u8 = " ".* ++ @as([max_text - 1]u8, @splat(0)),
-    /// The number of bytes of `text` in use.
+    /// The cell's text, in its first `len` bytes. Read it with `text`.
+    bytes: [max_len]u8 = " ".* ++ @as([max_len - 1]u8, @splat(0)),
+    /// The number of bytes of `bytes` in use.
     len: u8 = 1,
     /// The highlight id, looked up in a `Palette`. Id 0 is the default.
-    hl: u32 = 0,
+    highlight: u32 = 0,
 
     /// The most bytes a cell's text can hold. `init` stores longer text as
     /// U+FFFD, the replacement character.
-    pub const max_text = 31;
+    pub const max_len = 31;
 
-    /// The cell's text.
-    pub fn str(self: *const Cell) []const u8 {
-        return self.text[0..self.len];
+    /// The cell's text: one grapheme cluster, which is a character together
+    /// with any accents or other marks that combine with it. Empty for the
+    /// right half of a wide character, which the left half already covers.
+    pub fn text(self: *const Cell) []const u8 {
+        return self.bytes[0..self.len];
     }
 
-    /// A cell showing `text` with highlight `hl`. Text longer than
-    /// `max_text` bytes becomes U+FFFD.
-    pub fn init(text: []const u8, hl: u32) Cell {
-        var c: Cell = .{ .hl = hl };
-        const t = if (text.len <= max_text) text else "\u{fffd}";
-        @memcpy(c.text[0..t.len], t);
+    /// A cell showing `grapheme` with highlight `highlight`. A grapheme longer
+    /// than `max_len` bytes becomes U+FFFD.
+    pub fn init(grapheme: []const u8, highlight: u32) Cell {
+        var c: Cell = .{ .highlight = highlight };
+        const t = if (grapheme.len <= max_len) grapheme else "\u{fffd}";
+        @memcpy(c.bytes[0..t.len], t);
         c.len = @intCast(t.len);
         return c;
     }
@@ -114,7 +114,7 @@ pub fn clear(self: *Grid) void {
     self.scrolls_len = 0;
 }
 
-/// Moves the cells in rows `top..bot` and columns `left..right` up by
+/// Moves the cells in rows `top..bottom` and columns `left..right` up by
 /// `rows`, or down if `rows` is negative. Each range includes its start and
 /// stops before its end. The rows the move uncovers keep their old cells
 /// until the caller writes new ones.
@@ -123,18 +123,18 @@ pub fn clear(self: *Grid) void {
 /// repeat, or marked dirty, so the next frame shows the move either way.
 ///
 /// Returns `error.OutOfBounds` if the region doesn't fit in the grid.
-pub fn scroll(self: *Grid, top: u32, bot: u32, left: u32, right: u32, rows: i64) error{OutOfBounds}!void {
-    if (top > bot or bot > self.height or left > right or right > self.width) return error.OutOfBounds;
+pub fn scroll(self: *Grid, top: u32, bottom: u32, left: u32, right: u32, rows: i64) error{OutOfBounds}!void {
+    if (top > bottom or bottom > self.height or left > right or right > self.width) return error.OutOfBounds;
     if (rows == 0) return;
-    const n: u32 = @intCast(@min(@abs(rows), bot - top));
+    const n: u32 = @intCast(@min(@abs(rows), bottom - top));
     const w = right - left;
     if (rows > 0) {
         // up: copy top to bottom, so no source row is overwritten first
         var r = top;
-        while (r + n < bot) : (r += 1) self.copyRow(r + n, r, left, w);
+        while (r + n < bottom) : (r += 1) self.copyRow(r + n, r, left, w);
     } else {
         // down: copy bottom to top, for the same reason
-        var r = bot;
+        var r = bottom;
         while (r > top + n) {
             r -= 1;
             self.copyRow(r - n, r, left, w);
@@ -145,18 +145,18 @@ pub fn scroll(self: *Grid, top: u32, bot: u32, left: u32, right: u32, rows: i64)
     // keeps some rows, and only `max_scrolls` of them per frame. Anything
     // else redraws the whole region.
     const full = left == 0 and right == self.width;
-    if (!full or n == bot - top or self.scrolls_len == max_scrolls) {
-        for (top..bot) |r| self.dirty.set(r);
+    if (!full or n == bottom - top or self.scrolls_len == max_scrolls) {
+        for (top..bottom) |r| self.dirty.set(r);
         return;
     }
-    self.scrolls[self.scrolls_len] = .{ .top = top, .bot = bot, .rows = if (rows > 0) @intCast(n) else -@as(i32, @intCast(n)) };
+    self.scrolls[self.scrolls_len] = .{ .top = top, .bottom = bottom, .rows = if (rows > 0) @intCast(n) else -@as(i32, @intCast(n)) };
     self.scrolls_len += 1;
     // dirty bits move with their rows; only the rows left behind are new
     if (rows > 0) {
-        for (top..bot - n) |r| self.dirty.setValue(r, self.dirty.isSet(r + n));
-        for (bot - n..bot) |r| self.dirty.set(r);
+        for (top..bottom - n) |r| self.dirty.setValue(r, self.dirty.isSet(r + n));
+        for (bottom - n..bottom) |r| self.dirty.set(r);
     } else {
-        var r = bot;
+        var r = bottom;
         while (r > top + n) {
             r -= 1;
             self.dirty.setValue(r, self.dirty.isSet(r - n));
@@ -179,7 +179,7 @@ const Writer = std.Io.Writer;
 /// doesn't fit in `buf` is cut off.
 pub fn rowText(self: *const Grid, r: u32, buf: []u8) []const u8 {
     var w: Writer = .fixed(buf);
-    for (self.row(r)) |c| w.writeAll(c.str()) catch break;
+    for (self.row(r)) |c| w.writeAll(c.text()) catch break;
     return w.buffered();
 }
 
@@ -228,7 +228,7 @@ test "full-width scrolls are kept; dirty rows move with them" {
     g.dirty.set(3);
 
     try g.scroll(0, 5, 0, 2, 2);
-    try testing.expectEqualSlices(Scroll, &.{.{ .top = 0, .bot = 5, .rows = 2 }}, g.pendingScrolls());
+    try testing.expectEqualSlices(Scroll, &.{.{ .top = 0, .bottom = 5, .rows = 2 }}, g.pendingScrolls());
     // row 3 moved to 1; rows 3 and 4 were left behind
     for ([_]bool{ false, true, false, true, true }, 0..) |want, r| try testing.expectEqual(want, g.dirty.isSet(r));
 

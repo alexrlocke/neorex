@@ -54,7 +54,7 @@ pub fn replayScrolls(grid: *Grid, w: *Writer) Writer.Error!void {
     // SU and SD fill with the current background
     try w.writeAll("\x1b[0m");
     for (scrolls) |s| {
-        try w.print("\x1b[{d};{d}r", .{ s.top + 1, s.bot });
+        try w.print("\x1b[{d};{d}r", .{ s.top + 1, s.bottom });
         if (s.rows > 0) {
             try w.print("\x1b[{d}S", .{s.rows});
         } else {
@@ -100,10 +100,10 @@ pub fn drawRow(row: []const Grid.Cell, palette: *const Palette, r: u32, cols: u3
     if (cells.len == 0) return clearToEnd(palette, w, current);
 
     // trailing blanks in the last cell's highlight are cleared, not printed
-    const clear_hl = cells[cells.len - 1].hl;
+    const clear_highlight = cells[cells.len - 1].highlight;
     var clear_col = cells.len;
-    if (canClear(palette, clear_hl)) {
-        while (clear_col > 0 and isBlank(cells[clear_col - 1], clear_hl)) clear_col -= 1;
+    if (canClear(palette, clear_highlight)) {
+        while (clear_col > 0 and isBlank(cells[clear_col - 1], clear_highlight)) clear_col -= 1;
     }
 
     // A hyperlink (OSC 8) stays open across moves and SGR resets, so each
@@ -112,20 +112,20 @@ pub fn drawRow(row: []const Grid.Cell, palette: *const Palette, r: u32, cols: u3
     for (cells[0..clear_col], 0..) |*cell, c| {
         // the right half of a wide char: the terminal already moved past it
         if (cell.len == 0) continue;
-        try setHl(palette, cell.hl, w, current);
-        const want = palette.attr(cell.hl).url;
+        try setHighlight(palette, cell.highlight, w, current);
+        const want = palette.attr(cell.highlight).url;
         if (!std.meta.eql(want, link)) {
             try writeLink(palette.url(.{ .url = want }), w);
             link = want;
         }
         // a wide char cut in half at the edge would wrap
         const cut = c + 1 == cells.len and cells.len < row.len and row[c + 1].len == 0;
-        try w.writeAll(if (cut) " " else cell.str());
+        try w.writeAll(if (cut) " " else cell.text());
     }
     if (link != null) try writeLink(null, w);
     if (clear_col < cells.len) {
         // EL fills with the current background
-        try setHl(palette, clear_hl, w, current);
+        try setHighlight(palette, clear_highlight, w, current);
         try w.writeAll("\x1b[K");
     } else if (cells.len < cols) {
         // past a grid narrower than the terminal
@@ -146,26 +146,26 @@ pub fn clearRow(palette: *const Palette, r: u32, w: *Writer, current: *?u32) Wri
 }
 
 fn clearToEnd(palette: *const Palette, w: *Writer, current: *?u32) Writer.Error!void {
-    try setHl(palette, 0, w, current);
+    try setHighlight(palette, 0, w, current);
     try w.writeAll("\x1b[K");
 }
 
 /// EL keeps only the background, so nothing else may show on a blank.
-fn canClear(palette: *const Palette, hl: u32) bool {
-    const a = palette.attr(hl);
+fn canClear(palette: *const Palette, highlight: u32) bool {
+    const a = palette.attr(highlight);
     return !a.reverse and !a.strikethrough and !a.overline and a.underline == .none;
 }
 
-fn isBlank(cell: Grid.Cell, hl: u32) bool {
-    return cell.hl == hl and std.mem.eql(u8, cell.str(), " ");
+fn isBlank(cell: Grid.Cell, highlight: u32) bool {
+    return cell.highlight == highlight and std.mem.eql(u8, cell.text(), " ");
 }
 
-/// Switches the terminal to highlight `hl`. Writes nothing when `current`
+/// Switches the terminal to highlight `highlight`. Writes nothing when `current`
 /// says the terminal already has it, and updates `current` otherwise.
-pub fn setHl(palette: *const Palette, hl: u32, w: *Writer, current: *?u32) Writer.Error!void {
-    if (current.* == hl) return;
-    current.* = hl;
-    try writeSgr(palette.attr(hl), palette, w);
+pub fn setHighlight(palette: *const Palette, highlight: u32, w: *Writer, current: *?u32) Writer.Error!void {
+    if (current.* == highlight) return;
+    current.* = highlight;
+    try writeSgr(palette.attr(highlight), palette, w);
 }
 
 /// Writes one SGR sequence that resets the text attributes, then sets
@@ -190,9 +190,9 @@ pub fn writeSgr(attr: Palette.Attr, palette: *const Palette, w: *Writer) Writer.
         .dotted => ";4:4",
         .dashed => ";4:5",
     });
-    try writeLayer(w, 30, attr.fg, attr.fg_idx, palette.default_fg);
-    try writeLayer(w, 40, attr.bg, attr.bg_idx, palette.default_bg);
-    if (attr.underline != .none) try writeColor(w, 58, attr.sp orelse palette.default_sp);
+    try writeLayer(w, 30, attr.fg, attr.fg_index, palette.default_fg);
+    try writeLayer(w, 40, attr.bg, attr.bg_index, palette.default_bg);
+    if (attr.underline != .none) try writeColor(w, 58, attr.underline_color orelse palette.default_underline_color);
     try w.writeByte('m');
 }
 
@@ -297,8 +297,8 @@ test "scrolls go first, inside a scroll region" {
     defer f.deinit();
     const g = &f.g;
     g.dirty.unsetAll();
-    g.scrolls[0] = .{ .top = 1, .bot = 4, .rows = 2 };
-    g.scrolls[1] = .{ .top = 0, .bot = 4, .rows = -1 };
+    g.scrolls[0] = .{ .top = 1, .bottom = 4, .rows = 2 };
+    g.scrolls[1] = .{ .top = 0, .bottom = 4, .rows = -1 };
     g.scrolls_len = 2;
     try f.expectFrame(begin_s ++
         "\x1b[0m\x1b[2;4r\x1b[2S\x1b[1;4r\x1b[1T\x1b[r" ++
@@ -354,8 +354,8 @@ test "sgr draws palette indices when RGB is null" {
     var buf: [64]u8 = undefined;
     var w: Writer = .fixed(&buf);
     // RGB wins over the index; an index stands in for the default
-    try writeSgr(.{ .fg = 0xff0000, .fg_idx = 4, .bg_idx = 12 }, &p, &w);
-    try writeSgr(.{ .fg_idx = 3, .bg_idx = 200 }, &p, &w);
+    try writeSgr(.{ .fg = 0xff0000, .fg_index = 4, .bg_index = 12 }, &p, &w);
+    try writeSgr(.{ .fg_index = 3, .bg_index = 200 }, &p, &w);
     try testing.expectEqualStrings("\x1b[0;38;2;255;0;0;104m" ++ "\x1b[0;33;48;5;200m", w.buffered());
 }
 
@@ -363,6 +363,6 @@ test "sgr uses defaults for null colors" {
     var p: Palette = .{ .default_fg = 0x010203 };
     var buf: [128]u8 = undefined;
     var w: Writer = .fixed(&buf);
-    try writeSgr(.{ .italic = true, .underline = .curl, .sp = 0x00ff00 }, &p, &w);
+    try writeSgr(.{ .italic = true, .underline = .curl, .underline_color = 0x00ff00 }, &p, &w);
     try testing.expectEqualStrings("\x1b[0;3;4:3;38;2;1;2;3;58;2;0;255;0m", w.buffered());
 }

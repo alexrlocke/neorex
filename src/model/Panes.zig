@@ -4,7 +4,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Pane = @import("Pane.zig");
-const FloatGroups = @import("screen").FloatGroups;
+const FloatGroups = @import("nvim_ui").FloatGroups;
 
 const Panes = @This();
 

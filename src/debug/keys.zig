@@ -17,7 +17,7 @@ const modes_off = term.input.kitty_pop ++ "\x1b[?1006l\x1b[?1002l\x1b[?1004l\x1b
 
 pub fn run() !void {
     var out_buf: [16 * 1024]u8 = undefined;
-    var terminal = try term.Terminal.init(std.posix.STDIN_FILENO, &out_buf);
+    var terminal = try term.Tty.init(std.posix.STDIN_FILENO, &out_buf);
     defer terminal.deinit();
 
     // before reading the size, so a resize in between isn't missed

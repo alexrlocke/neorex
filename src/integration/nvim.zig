@@ -1,4 +1,4 @@
-//! `Nvim`, the connection, against a real Neovim: requests, errors, a socket
+//! `nvim.Client`, the connection, against a real Neovim: requests, errors, a socket
 //! to a `--listen`ing Neovim, and replies too large for one read.
 
 const std = @import("std");
@@ -56,7 +56,7 @@ test "connect to a listening neovim" {
     }
 
     var buf: [256]u8 = undefined;
-    var nvim_client = try nvim.Nvim.connectRetry(io, path, &buf);
+    var nvim_client = try nvim.Client.connectRetry(io, path, &buf);
     defer nvim_client.deinit(gpa);
     const id = try nvim_client.request("nvim_eval", 1);
     try msgpack.writeStr(nvim_client.writer(), "1+2");

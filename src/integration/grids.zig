@@ -2,8 +2,8 @@
 
 const std = @import("std");
 const testing = std.testing;
-const Grids = @import("screen").Grids;
-const Grid = @import("cells").Grid;
+const Grids = @import("nvim_ui").Grids;
+const Grid = @import("screen").Grid;
 const nvim = @import("nvim");
 
 const msgpack = @import("msgpack");

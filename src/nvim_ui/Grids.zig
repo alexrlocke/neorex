@@ -6,17 +6,17 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const msgpack = @import("msgpack");
-const cells = @import("cells");
+const screen = @import("screen");
 const Cursor = @import("Cursor.zig");
 const decode = @import("decode.zig");
 
 const Grids = @This();
 
-grids: std.AutoArrayHashMapUnmanaged(u32, cells.Grid) = .empty,
+grids: std.AutoArrayHashMapUnmanaged(u32, screen.Grid) = .empty,
 /// Windows by grid id.
 wins: std.AutoArrayHashMapUnmanaged(u32, Win) = .empty,
 /// The highlights every grid is drawn with.
-palette: cells.Palette = .{},
+palette: screen.Palette = .{},
 /// Neovim's cursor state: how the cursor looks in each mode, and whether
 /// Neovim is busy.
 cursor: Cursor = .{},
@@ -60,8 +60,9 @@ pub const Float = struct {
     focusable: bool = true,
     /// Neovim's drawing order among equal zindexes.
     compindex: u32 = 0,
-    /// Where Neovim put it on grid 1, kept inside the screen.
-    screen: ?[2]i32 = null,
+    /// Where Neovim put it on grid 1, kept inside it: `screen_row` and
+    /// `screen_col` of `win_float_pos`.
+    editor_pos: ?[2]i32 = null,
 
     pub const Anchor = enum { nw, ne, sw, se };
 };
@@ -73,8 +74,8 @@ pub const Placed = struct {
     col: i32,
     zindex: u32,
     compindex: u32,
-    /// On the screen (grid 1 or the message grid), not over a window.
-    on_screen: bool = false,
+    /// An editor float: on grid 1 or the message grid, not over a window.
+    on_editor: bool = false,
     /// On the message grid, which shows at the bottom.
     on_msg: bool = false,
     /// The editor-relative float it hangs from, itself included; 0 if none.
@@ -103,7 +104,7 @@ pub fn terminalOutput(self: *const Grids) []const u8 {
 }
 
 /// Grid `id`, if it exists. Valid until the next `applyRedraw`.
-pub fn get(self: *const Grids, id: u32) ?*cells.Grid {
+pub fn get(self: *const Grids, id: u32) ?*screen.Grid {
     return self.grids.getPtr(id);
 }
 
@@ -118,18 +119,18 @@ pub fn winOn(self: *const Grids, grid: u32) ?Win {
     return self.wins.get(grid);
 }
 
-/// The floats over grid `base`, and over the screen too if `screen`
+/// The floats over grid `base`, and the editor floats too if `include_editor`
 /// (floats on grid 1 and the message grid), lowest first. Floats hanging
 /// from an editor float in `skip` are left out.
-pub fn floatsOver(self: *const Grids, base: u32, screen: bool, skip: []const u32, out: *[max_floats]Placed) []Placed {
+pub fn floatsOver(self: *const Grids, base: u32, include_editor: bool, skip: []const u32, out: *[max_floats]Placed) []Placed {
     var n: usize = 0;
     for (self.wins.keys(), self.wins.values()) |id, w| {
         if (w.kind != .float or n == out.len) continue;
         const p = self.place(id) orelse continue;
         if (p.top != 0 and std.mem.indexOfScalar(u32, skip, p.top) != null) continue;
-        const on_screen = p.root == 1 or p.root == self.msg_grid;
-        if (p.root != base and !(screen and on_screen)) continue;
-        out[n] = .{ .grid = id, .row = p.row, .col = p.col, .zindex = w.float.zindex, .compindex = w.float.compindex, .on_screen = on_screen, .on_msg = p.root == self.msg_grid, .top = p.top };
+        const on_editor = p.root == 1 or p.root == self.msg_grid;
+        if (p.root != base and !(include_editor and on_editor)) continue;
+        out[n] = .{ .grid = id, .row = p.row, .col = p.col, .zindex = w.float.zindex, .compindex = w.float.compindex, .on_editor = on_editor, .on_msg = p.root == self.msg_grid, .top = p.top };
         n += 1;
     }
     const placed = out[0..n];
@@ -159,7 +160,7 @@ pub fn place(self: *const Grids, id: u32) ?Place {
         const g = self.get(grid) orelse return null;
         if (float.anchor_grid == 1) {
             top = grid;
-            if (float.screen) |pos| return .{ .root = 1, .row = row + pos[0], .col = col + pos[1], .top = top };
+            if (float.editor_pos) |pos| return .{ .root = 1, .row = row + pos[0], .col = col + pos[1], .top = top };
         }
         row += @as(i32, @intFromFloat(@floor(float.row))) - if (float.anchor == .sw or float.anchor == .se) @as(i32, @intCast(g.height)) else 0;
         col += @as(i32, @intFromFloat(@floor(float.col))) - if (float.anchor == .ne or float.anchor == .se) @as(i32, @intCast(g.width)) else 0;
@@ -179,9 +180,9 @@ pub fn place(self: *const Grids, id: u32) ?Place {
 /// line, or more while a long message scrolls up.
 pub fn msgRows(self: *const Grids) u32 {
     const id = self.msg_grid orelse return 0;
-    const screen = self.get(1) orelse return 0;
+    const grid1 = self.get(1) orelse return 0;
     const msg = self.get(id) orelse return 0;
-    return @min(screen.height -| self.msg_row, msg.height);
+    return @min(grid1.height -| self.msg_row, msg.height);
 }
 
 /// Applies a `redraw` notification's params. True if it ended a frame
@@ -320,7 +321,7 @@ fn apply(self: *Grids, gpa: Allocator, event: Event, d: *msgpack.Decoder, len: u
                 return 8;
             }
             f.compindex = try expectInt(d, u32);
-            f.screen = .{ try expectInt(d, i32), try expectInt(d, i32) };
+            f.editor_pos = .{ try expectInt(d, i32), try expectInt(d, i32) };
             try self.wins.put(gpa, id, .{ .win = win, .kind = kind, .float = f });
             return 11;
         },
@@ -379,7 +380,7 @@ fn expectInt(d: *msgpack.Decoder, comptime T: type) !T {
 
 const testing = std.testing;
 const Writer = std.Io.Writer;
-const rowText = cells.Grid.rowText;
+const rowText = screen.Grid.rowText;
 
 /// Builds redraw params from events written by `f`, then applies them.
 fn applyTest(gs: *Grids, comptime f: fn (*Writer) anyerror!void) !bool {
@@ -469,7 +470,7 @@ test "events go to their grids; windows are tracked" {
             try lineEvent(w, 2, 0, 0, "y");
         }
     }.f);
-    try testing.expectEqual(@as(?*cells.Grid, null), gs.get(2));
+    try testing.expectEqual(@as(?*screen.Grid, null), gs.get(2));
     try testing.expectEqual(@as(?u32, null), gs.gridOf(1000));
     try testing.expectEqual(Win.Kind.hidden, gs.winOn(3).?.kind);
 }
@@ -558,10 +559,10 @@ test "ui_send collects bytes for the terminal" {
 }
 
 /// `["win_float_pos", [grid, win, anchor, anchor_grid, row, col, true, zindex, compindex, screen_row, screen_col]]`
-fn floatEvent(w: *Writer, grid: i64, anchor: []const u8, anchor_grid: i64, row: f64, col: f64, zindex: i64, screen: ?[2]i64) !void {
+fn floatEvent(w: *Writer, grid: i64, anchor: []const u8, anchor_grid: i64, row: f64, col: f64, zindex: i64, editor_pos: ?[2]i64) !void {
     try msgpack.writeArrayHeader(w, 2);
     try msgpack.writeStr(w, "win_float_pos");
-    try msgpack.writeArrayHeader(w, if (screen != null) 11 else 8);
+    try msgpack.writeArrayHeader(w, if (editor_pos != null) 11 else 8);
     try msgpack.writeInt(w, grid);
     try w.writeAll(&.{ 0xc7, 0x03, 0x01, 0xcd, 0x03, 0xf0 });
     try msgpack.writeStr(w, anchor);
@@ -570,7 +571,7 @@ fn floatEvent(w: *Writer, grid: i64, anchor: []const u8, anchor_grid: i64, row: 
     try msgpack.writeFloat(w, col);
     try msgpack.writeBool(w, true);
     try msgpack.writeInt(w, zindex);
-    if (screen) |s| {
+    if (editor_pos) |s| {
         try msgpack.writeInt(w, 0);
         try msgpack.writeInt(w, s[0]);
         try msgpack.writeInt(w, s[1]);
@@ -592,7 +593,7 @@ test "floats are placed over the grid under them" {
             try floatEvent(w, 3, "SE", 2, 6.5, 10, 50, null);
             // over the float, so over grid 2 too; drawn above it
             try floatEvent(w, 4, "NW", 3, 1, 1, 40, .{ 0, 0 });
-            // on the screen: where Neovim put it
+            // an editor float: where Neovim put it
             try floatEvent(w, 5, "NW", 1, 30, 30, 50, .{ 7, 2 });
             try ev(w, "flush", &.{});
         }
@@ -604,7 +605,7 @@ test "floats are placed over the grid under them" {
     try testing.expectEqual(Placed{ .grid = 3, .row = 4, .col = 6, .zindex = 50, .compindex = 0 }, over[1]);
     const all = gs.floatsOver(2, true, &.{}, &buf);
     try testing.expectEqual(3, all.len);
-    try testing.expectEqual(Placed{ .grid = 5, .row = 7, .col = 2, .zindex = 50, .compindex = 0, .on_screen = true, .top = 5 }, all[2]);
+    try testing.expectEqual(Placed{ .grid = 5, .row = 7, .col = 2, .zindex = 50, .compindex = 0, .on_editor = true, .top = 5 }, all[2]);
     // left out with the editor float it hangs from
     try testing.expectEqual(2, gs.floatsOver(2, true, &.{5}, &buf).len);
 }
@@ -618,7 +619,7 @@ test "floats over an editor float hang from it" {
             try ev(w, "grid_resize", &.{ 3, 20, 8 });
             try ev(w, "grid_resize", &.{ 4, 10, 1 });
             try ev(w, "grid_resize", &.{ 5, 4, 2 });
-            // a box on the screen, an input inside it, the pair on a third
+            // a box on grid 1, an input inside it, the pair on a third
             try floatEvent(w, 3, "NW", 1, 2, 5, 50, .{ 2, 5 });
             try floatEvent(w, 4, "NW", 3, 1, 1, 51, null);
             try floatEvent(w, 5, "NW", 4, 0, 2, 52, null);

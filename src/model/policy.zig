@@ -14,7 +14,7 @@ const Allocator = std.mem.Allocator;
 const Pane = @import("Pane.zig");
 const Panes = @import("Panes.zig");
 const WindowChanges = @import("WindowChanges.zig");
-const Grids = @import("screen").Grids;
+const Grids = @import("nvim_ui").Grids;
 
 /// What matching panes to Neovim's windows calls for, after a flush.
 pub const Reconcile = struct {

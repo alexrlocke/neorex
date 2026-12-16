@@ -1,7 +1,7 @@
 //! Neovim, from neorex's side: the connection, its messages, the Lua that
 //! keeps windows as panes, options, input and the runtime path.
 
-pub const Nvim = @import("Nvim.zig");
+pub const Client = @import("Client.zig");
 pub const rpc = @import("rpc.zig");
 pub const windows = @import("windows.zig");
 pub const Options = @import("Options.zig");
@@ -11,5 +11,5 @@ pub const runtime = @import("runtime.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());
-    _ = @import("Framer.zig"); // internal: Nvim's, not exported, but has tests
+    _ = @import("Framer.zig"); // internal: Client's, not exported, but has tests
 }
