@@ -273,6 +273,7 @@ fn accept(self: *Daemon, server: *net.Server) !void {
             pane.awaiting_layout = false;
         } else try self.addTimer(.layout_timer, layout_wait_ms);
     }
+    noteLayerSize(pane);
     try self.sizeWindow(pane);
     if (pane.layer != null) try self.refit(pane);
     try self.nvim_client.flush();
@@ -312,7 +313,10 @@ fn layoutWaitOver(self: *Daemon) !void {
     for (self.panes.list.items) |*p| if (p.awaiting_layout and p.connected()) {
         p.awaiting_layout = false;
         any = true;
-        if (p.layer != null) try self.refit(p) else try self.sizeWindow(p);
+        if (p.layer) |*l| {
+            l.size_refused = true;
+            try self.refit(p);
+        } else try self.sizeWindow(p);
     };
     if (!any) return;
     try self.nvim_client.flush();
@@ -351,6 +355,7 @@ fn handleResize(self: *Daemon, pane: *model.Pane) !void {
     pane.awaiting_layout = false;
     surface.view.resize(window_size.col, window_size.row);
     pane.terminal_size = .{ window_size.col, window_size.row };
+    noteLayerSize(pane);
     try self.sizeWindow(pane);
     // whatever Rex gave, asked for or not: the floats fit it
     if (pane.layer != null) try self.refit(pane);
@@ -895,13 +900,23 @@ fn onFloatsMoved(self: *Daemon, p: *model.Pane) !void {
     try self.sizeLayer(p, self.layerSize(bounds));
 }
 
+/// A floating pane's terminal is a size we didn't ask for: a Rex app owns
+/// it and sizes it itself, so stop waiting for the sizes we ask for.
+fn noteLayerSize(p: *model.Pane) void {
+    const l = if (p.layer) |*l| l else return;
+    const size = p.terminal_size orelse return;
+    if (!std.mem.eql(u32, &size, &l.size_asked)) l.size_refused = true;
+}
+
 /// Gives a floating pane's terminal `size` and fits its floats to it. No
 /// app sizes that terminal (none owns it), so we ask Rex, and the floats fit
 /// once it says its size (`handleResize`), or once the wait is over.
 fn sizeLayer(self: *Daemon, p: *model.Pane, size: [2]u32) !void {
     const current = p.terminal_size orelse return;
     if (std.mem.eql(u32, &current, &size)) return self.refit(p);
+    p.layer.?.size_asked = size;
     try self.rex_session.resizeTerminal(&p.rex_block.?, size[0], size[1]);
+    if (p.layer.?.size_refused) return self.refit(p);
     p.awaiting_layout = true;
     try self.addTimer(.layout_timer, layout_wait_ms);
 }
@@ -952,6 +967,7 @@ fn newLayer(self: *Daemon, g: nvim_ui.FloatGroups.Group) !void {
     pane.layer.?.bounds_asked = 1;
     const pane_id = pane.id;
     const size = self.layerSize(bounds);
+    pane.layer.?.size_asked = size;
 
     var id_buf: [16]u8 = undefined;
     const id = try std.fmt.bufPrint(&id_buf, "{d}", .{pane_id});
