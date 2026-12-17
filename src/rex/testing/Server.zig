@@ -396,6 +396,20 @@ pub fn waitForExit(s: *Server, i: usize) !void {
     }.done);
 }
 
+/// Waits until block `i`'s program has exited and every process holding its
+/// terminal has closed it, so `output` holds all that was written. Use it,
+/// not `waitForExit`, before checking what was written last: a process that
+/// was handed the terminal, as a pane helper hands it to the daemon, can
+/// still write after the program exits.
+pub fn waitForHangup(s: *Server, i: usize) !void {
+    try s.waitUntil(i, struct {
+        fn done(index: usize, server: *const Server) bool {
+            const b = server.blocks.items[index];
+            return b.exited and b.drained;
+        }
+    }.done);
+}
+
 /// Waits until block `i`'s terminal has answered every query its program
 /// has sent so far. With `answer_delay_ms` set, this is how a test knows
 /// the last answer has been sent.
