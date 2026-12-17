@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const testing = std.testing;
-const Grids = @import("screen").Grids;
+const Grids = @import("nvim_ui").Grids;
 
 /// Applies Neovim's redraws until `done` holds after a flush.
 pub fn pumpUntil(nvim_client: anytype, gs: *Grids, comptime done: fn (*Grids) bool) !void {

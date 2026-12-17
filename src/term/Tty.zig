@@ -4,9 +4,10 @@ const std = @import("std");
 const builtin = @import("builtin");
 const input = @import("input.zig");
 
-const Terminal = @This();
+const Tty = @This();
 
-/// Not necessarily stdin; the daemon will drive panes' terminals.
+/// The terminal's file descriptor. Not necessarily stdin: a program can
+/// also drive a terminal it was handed, such as one passed over a Unix socket.
 fd: std.posix.fd_t,
 /// Settings before raw mode, restored on deinit.
 original: std.posix.termios,
@@ -18,7 +19,7 @@ extern "c" fn cfmakeraw(t: *std.posix.termios) void;
 const vtable: std.Io.Writer.VTable = .{ .drain = drain };
 
 /// Switches `fd` to raw mode. Fails if it isn't a terminal.
-pub fn init(fd: std.posix.fd_t, buffer: []u8) !Terminal {
+pub fn init(fd: std.posix.fd_t, buffer: []u8) !Tty {
     const original = try getattr(fd);
 
     var raw = original;
@@ -33,7 +34,7 @@ pub fn init(fd: std.posix.fd_t, buffer: []u8) !Terminal {
 }
 
 /// Flushes, then restores the original settings. Errors are ignored.
-pub fn deinit(self: *Terminal) void {
+pub fn deinit(self: *Tty) void {
     self.flush() catch {};
     setattr(self.fd, self.original) catch {};
 }
@@ -83,7 +84,7 @@ test "raw mode round trip on a pty" {
     defer _ = std.c.close(slave);
 
     var buf: [64]u8 = undefined;
-    var term = try Terminal.init(slave, &buf);
+    var term = try Tty.init(slave, &buf);
     const now = try getattr(slave);
     try std.testing.expect(!now.lflag.ICANON);
     try std.testing.expect(!now.lflag.ECHO);
@@ -124,7 +125,7 @@ test "drainAnswers reads the answers the terminal has sent" {
         defer _ = std.c.close(slave);
 
         var buf: [64]u8 = undefined;
-        var term = try Terminal.init(slave, &buf);
+        var term = try Tty.init(slave, &buf);
         try writeAll(master, c.answered);
         const start = std.Io.Clock.awake.now(io).toMilliseconds();
         term.drainAnswers(io, c.timeout_ms);
@@ -156,7 +157,7 @@ test "drainAnswers reads the answers the terminal has sent" {
 /// has been read by then. It gives up after `timeout_ms`, or if the terminal
 /// closes. Anything typed meanwhile is thrown away as well, just as `deinit`
 /// throws away unread input.
-pub fn drainAnswers(self: *Terminal, io: std.Io, timeout_ms: u32) void {
+pub fn drainAnswers(self: *Tty, io: std.Io, timeout_ms: u32) void {
     self.writer.writeAll(input.status_query) catch return;
     self.flush() catch return;
     var parser: input.Parser = .{};
@@ -175,21 +176,21 @@ pub fn drainAnswers(self: *Terminal, io: std.Io, timeout_ms: u32) void {
 }
 
 /// Current size in cells.
-pub fn size(self: *const Terminal) !std.posix.winsize {
+pub fn size(self: *const Tty) !std.posix.winsize {
     var ws: std.posix.winsize = undefined;
     if (std.c.ioctl(self.fd, std.c.T.IOCGWINSZ, &ws) != 0) return error.NoTerminalSize;
     return ws;
 }
 
 /// Sends the buffered frame.
-pub fn flush(self: *Terminal) !void {
+pub fn flush(self: *Tty) !void {
     try self.writer.flush();
 }
 
 /// Sends the buffer, then `data` with the last slice repeated `splat` times.
 /// Returns bytes of `data` consumed, not counting the buffer.
 fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
-    const self: *Terminal = @fieldParentPtr("writer", w);
+    const self: *Tty = @fieldParentPtr("writer", w);
 
     writeAll(self.fd, w.buffer[0..w.end]) catch return error.WriteFailed;
     w.end = 0;

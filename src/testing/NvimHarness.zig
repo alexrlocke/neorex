@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const testing = std.testing;
-const Grids = @import("screen").Grids;
+const Grids = @import("nvim_ui").Grids;
 const nvim = @import("nvim");
 
 const msgpack = @import("msgpack");
@@ -11,7 +11,7 @@ const lua_notes = @import("lua_notes");
 
 const NvimHarness = @This();
 
-nvim_client: nvim.Nvim,
+nvim_client: nvim.Client,
 grids: Grids = .{},
 notes: std.ArrayList(lua_notes.Note) = .empty,
 /// Each window's last title, copied: a note's points into the read buffer.

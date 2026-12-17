@@ -66,6 +66,7 @@ test {
     _ = @import("daemon/loop.zig");
     _ = @import("daemon/Surface.zig");
     _ = @import("daemon/Daemon.zig");
+    _ = @import("daemon/Session.zig");
     _ = launch;
     _ = serve;
     _ = @import("debug/PaneHost.zig");

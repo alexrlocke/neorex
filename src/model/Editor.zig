@@ -61,7 +61,7 @@ pub fn enteredFloats(self: *const Editor) []const i64 {
 /// The UI spans the whole Rex window, not just the pane, so floats such as
 /// pickers can use all of it. Its size is worked out from the pane's size
 /// and the pane's share of the window. A resize to the same size is never
-/// asked for, because every resize redraws the whole screen.
+/// asked for, because every resize redraws every grid.
 pub fn pendingSize(self: *const Editor, p: *const Pane) ?[2]u32 {
     const cols, const rows = p.terminal_size orelse return null;
     // Before Rex has shown where the pane sits, the pane's own size.

@@ -4,7 +4,8 @@
 const std = @import("std");
 const Writer = std.Io.Writer;
 const input = @import("term").input;
-const Nvim = @import("Nvim.zig");
+const Client = @import("Client.zig");
+const writeKey = @import("keys.zig").write;
 
 const msgpack = @import("msgpack");
 
@@ -58,7 +59,7 @@ fn route(self: *Forwarder, m: input.Mouse) struct { grid: u32, row: u16, col: u1
 
 /// Sends the input in `bytes` to Neovim and flushes. False if the user
 /// pressed Ctrl+Q to quit and `ctrl_q_quits` is set.
-pub fn feed(self: *Forwarder, nvim: *Nvim, bytes: []const u8) !bool {
+pub fn feed(self: *Forwarder, nvim: *Client, bytes: []const u8) !bool {
     // keys from one read go in one nvim_input
     var keys_buf: [4096]u8 = undefined;
     var keys: Writer = .fixed(&keys_buf);
@@ -68,7 +69,7 @@ pub fn feed(self: *Forwarder, nvim: *Nvim, bytes: []const u8) !bool {
             if (self.ctrl_q_quits and isQuit(k)) return false;
             // room for the longest key name
             if (keys.unusedCapacityLen() < 32) try sendKeys(nvim, &keys);
-            try input.writeNvim(k, &keys);
+            try writeKey(k, &keys);
         },
         .paste_start => self.paste_phase = 1,
         .paste => |text| {
@@ -104,7 +105,7 @@ pub fn feed(self: *Forwarder, nvim: *Nvim, bytes: []const u8) !bool {
 /// Sets 'background' to follow the terminal's theme, unless the user set
 /// `g:neorex_follow_theme` to false. Neovim reloads the colorscheme when
 /// 'background' changes, and does nothing when it doesn't.
-fn setBackground(nvim: *Nvim, dark: bool) !void {
+fn setBackground(nvim: *Client, dark: bool) !void {
     _ = try nvim.execLua(
         \\if vim.g.neorex_follow_theme ~= false then vim.o.background = ... end
     , 1);
@@ -112,7 +113,7 @@ fn setBackground(nvim: *Nvim, dark: bool) !void {
 }
 
 /// Sends buffered keys with `nvim_input`, then empties the buffer.
-fn sendKeys(nvim: *Nvim, keys: *Writer) !void {
+fn sendKeys(nvim: *Client, keys: *Writer) !void {
     if (keys.end == 0) return;
     _ = try nvim.request("nvim_input", 1);
     try msgpack.writeStr(nvim.writer(), keys.buffered());
@@ -120,7 +121,7 @@ fn sendKeys(nvim: *Nvim, keys: *Writer) !void {
 }
 
 /// One piece of a streamed `nvim_paste`. Terminals send newlines as CR.
-fn paste(nvim: *Nvim, text: []const u8, phase: i64) !void {
+fn paste(nvim: *Client, text: []const u8, phase: i64) !void {
     _ = try nvim.request("nvim_paste", 3);
     const w = nvim.writer();
     try msgpack.writeStrHeader(w, std.math.cast(u32, text.len) orelse return error.TooLong);
@@ -164,7 +165,7 @@ const MouseArgs = struct {
         return a;
     }
 
-    fn send(self: *const MouseArgs, nvim: *Nvim, grid: u32) !void {
+    fn send(self: *const MouseArgs, nvim: *Client, grid: u32) !void {
         _ = try nvim.request("nvim_input_mouse", 6);
         const w = nvim.writer();
         try msgpack.writeStr(w, self.button);

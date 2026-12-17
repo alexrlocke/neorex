@@ -16,12 +16,13 @@ const net = std.Io.net;
 const Allocator = std.mem.Allocator;
 const Loop = @import("loop.zig").Loop;
 const Surface = @import("Surface.zig");
+const Session = @import("Session.zig");
 const handoff = @import("handoff");
 
 const rex = @import("rex");
 const input = @import("term").input;
 const msgpack = @import("msgpack");
-const screen = @import("screen");
+const nvim_ui = @import("nvim_ui");
 const nvim = @import("nvim");
 const model = @import("model");
 const lua_notes = @import("lua_notes");
@@ -34,15 +35,15 @@ loop: *Loop,
 /// Our executable and the helpers' socket, for new panes' command.
 exe: []const u8,
 sock: []const u8,
-grids: screen.Grids = .{},
+grids: nvim_ui.Grids = .{},
 panes: model.Panes = .{},
 /// The terminal of each pane whose helper has connected, found by pane id.
 /// Daemon owns them. `connectPane` adds a pane's terminal, and
 /// `removePane` or `deinit` hangs it up.
 surfaces: std.AutoHashMapUnmanaged(u32, *Surface) = .empty,
-rex_session: rex.Session,
+rex_session: Session,
 /// The connection to Neovim. Only Daemon writes to it.
-nvim_client: *nvim.Nvim,
+nvim_client: *nvim.Client,
 /// What we know about Neovim, such as its current window and the UI's size.
 editor: model.Editor = .{},
 /// What was typed into the launching pane before Neovim was set up. It's
@@ -52,7 +53,7 @@ early_input: std.ArrayList(u8) = .empty,
 changes: model.WindowChanges = .{},
 titles: model.Titles = .{},
 /// Rex's tiled layout of the window holding our panes, as its last view had it.
-rex_layout: rex.LayoutTree = .{},
+rex_layout: rex.layout.Tree = .{},
 /// What `vim.g.neorex_config` last chose, as applied.
 options: nvim.Options = .default,
 /// Set by `stop`; `run` returns it.
@@ -566,7 +567,7 @@ fn onOptions(self: *Daemon, params: *msgpack.Decoder) !void {
 
 /// Hands `vim.ui.<func>` to Rex's palette, or gives back what it replaced.
 /// Without neorex's runtime on 'runtimepath' there's nothing to hand it to.
-fn setVimUi(nvim_client: *nvim.Nvim, func: []const u8, to_rex: bool) !void {
+fn setVimUi(nvim_client: *nvim.Client, func: []const u8, to_rex: bool) !void {
     _ = try nvim_client.execLua(
         \\local ok, ui = pcall(require, 'neorex.ui')
         \\if ok then ui.set(...) end
@@ -576,7 +577,7 @@ fn setVimUi(nvim_client: *nvim.Nvim, func: []const u8, to_rex: bool) !void {
 }
 
 /// Shows `lines`, one problem each, as a warning in Neovim.
-fn warn(nvim_client: *nvim.Nvim, lines: []const u8) !void {
+fn warn(nvim_client: *nvim.Client, lines: []const u8) !void {
     _ = try nvim_client.execLua(
         \\local text = ...
         \\local out = {}
@@ -597,7 +598,7 @@ fn onResize(self: *Daemon, rz: lua_notes.Resize) !void {
     if (self.rex_layout.zoomed_block != null) return;
     // the editor spans the Rex window, so its size is the window's
     const window = self.editor.size;
-    for ([_]rex.LayoutTree.Direction{ .horizontal, .vertical }, [_]i32{ rz.cols, rz.rows }, 0..) |dir, delta, axis| {
+    for ([_]rex.layout.Tree.Direction{ .horizontal, .vertical }, [_]i32{ rz.cols, rz.rows }, 0..) |dir, delta, axis| {
         const b = self.rex_layout.border(&block, dir) orelse continue;
         const n = self.rex_layout.node(b.split);
         const across = model.sizing.scaled(window[axis], n.rect[2 + axis]);
@@ -714,7 +715,7 @@ fn fixedPlace(self: *const Daemon, sp: lua_notes.Split) ?struct { anchor: [42]u8
     };
 }
 
-/// Claims the blocks of our tiled panes, for `LayoutTree.edgeAround`.
+/// Claims the blocks of our tiled panes, for `layout.Tree.edgeAround`.
 const OurTiledBlocks = struct {
     panes: *const model.Panes,
     pub fn isOurs(self: OurTiledBlocks, block: []const u8) bool {
@@ -846,8 +847,8 @@ fn onLayerBounds(self: *Daemon, block: []const u8, bounds: rex.layout.Rect) void
 /// floats ask for, then its size is Rex's: when they ask again, Rex may
 /// grant it (`onFloatsMoved`), and either way they fit what Rex gives.
 fn reconcileLayers(self: *Daemon) !void {
-    var buf: [screen.FloatGroups.max_groups]screen.FloatGroups.Group = undefined;
-    const groups = if (self.rex_session.conn != .closed) screen.FloatGroups.find(&self.grids, self.editor.enteredFloats(), &buf) else buf[0..0];
+    var buf: [nvim_ui.FloatGroups.max_groups]nvim_ui.FloatGroups.Group = undefined;
+    const groups = if (self.rex_session.conn != .closed) nvim_ui.FloatGroups.find(&self.grids, self.editor.enteredFloats(), &buf) else buf[0..0];
     var i = self.panes.list.items.len;
     while (i > 0) {
         i -= 1;
@@ -915,7 +916,7 @@ fn refit(self: *Daemon, p: *model.Pane) !void {
 /// nothing they kept clear of, such as the statusline under which-key. Too
 /// small to hold the frame and a cell, as a one-line notification is, it
 /// grows evenly around them.
-fn layerBounds(self: *const Daemon, g: screen.FloatGroups.Group) ?[4]f64 {
+fn layerBounds(self: *const Daemon, g: nvim_ui.FloatGroups.Group) ?[4]f64 {
     const grid1 = self.grids.get(1) orelse return null;
     if (grid1.width == 0 or grid1.height == 0) return null;
     const sw: f64 = @floatFromInt(grid1.width);
@@ -943,7 +944,7 @@ fn layerSize(self: *const Daemon, bounds: [4]f64) [2]u32 {
     return .{ @intCast(@max(cells[0] - layer_frame[0], 1)), @intCast(@max(cells[1] - layer_frame[1], 1)) };
 }
 
-fn newLayer(self: *Daemon, g: screen.FloatGroups.Group) !void {
+fn newLayer(self: *Daemon, g: nvim_ui.FloatGroups.Group) !void {
     const bounds = self.layerBounds(g) orelse return;
     const pane = try self.panes.addForGroup(self.gpa, g);
     pane.layer.?.bounds = bounds;
@@ -988,7 +989,7 @@ fn followLayer(self: *Daemon, p: *model.Pane) !?u32 {
     const cols, const rows = p.terminal_size orelse return null;
     const grid1 = self.grids.get(1) orelse return null;
     if (grid1.width == 0 or grid1.height == 0) return null;
-    // somewhere on the screen, or Neovim moves the floats back onto it and
+    // somewhere on grid 1, or Neovim moves the floats back onto it and
     // they never get there
     const w = @min(cols, grid1.width);
     const h = @min(rows, grid1.height);
@@ -1019,8 +1020,8 @@ fn layerOfWin(self: *const Daemon, win: i64) ?*model.Pane {
 
 /// A float in group `g` that takes focus: the input of a picker, which
 /// stacks above its box.
-fn focusableIn(self: *const Daemon, g: *const screen.FloatGroups.Group) ?i64 {
-    var best: ?screen.Grids.Win = null;
+fn focusableIn(self: *const Daemon, g: *const nvim_ui.FloatGroups.Group) ?i64 {
+    var best: ?nvim_ui.Grids.Win = null;
     for (self.grids.wins.keys(), self.grids.wins.values()) |id, w| {
         if (w.kind != .float or !w.float.focusable) continue;
         const top = (self.grids.place(id) orelse continue).top;
@@ -1036,7 +1037,7 @@ fn focusableIn(self: *const Daemon, g: *const screen.FloatGroups.Group) ?i64 {
 fn draw(self: *Daemon) !void {
     const focused = self.focusedPane();
     // floats in floating panes stay out of the others
-    var skip_buf: [screen.FloatGroups.max_groups * 16]u32 = undefined;
+    var skip_buf: [nvim_ui.FloatGroups.max_groups * 16]u32 = undefined;
     var skip_n: usize = 0;
     for (self.panes.list.items) |p| if (p.layerHides()) for (p.layer.?.group.topGrids()) |t| {
         if (skip_n == skip_buf.len) break;
@@ -1059,8 +1060,8 @@ fn draw(self: *Daemon) !void {
             continue;
         }
         const drawn = if (p.layer) |*l| blk: {
-            var mbuf: [screen.Grids.max_floats]screen.Grids.Placed = undefined;
-            const members = screen.FloatGroups.members(&self.grids, &l.group, &mbuf);
+            var mbuf: [nvim_ui.Grids.max_floats]nvim_ui.Grids.Placed = undefined;
+            const members = nvim_ui.FloatGroups.members(&self.grids, &l.group, &mbuf);
             s.forwarder.grid = if (members.len > 0) members[0].grid else 1;
             // the terminal's top left is where its editor floats start
             const origin = [2]i32{ @intCast(l.group.box[0]), @intCast(l.group.box[1]) };
@@ -1085,7 +1086,7 @@ fn draw(self: *Daemon) !void {
 }
 
 /// Mouse events on the floats drawn go to their grids.
-fn setTargets(f: *nvim.Forwarder, rects: []const screen.PaneView.Rect) void {
+fn setTargets(f: *nvim.Forwarder, rects: []const nvim_ui.PaneView.Rect) void {
     var buf: [nvim.Forwarder.max_targets]nvim.Forwarder.Target = undefined;
     const n = @min(rects.len, buf.len);
     for (rects[0..n], buf[0..n]) |r, *t| t.* = .{ .grid = r.grid, .row = r.row, .col = r.col, .width = r.width, .height = r.height };

@@ -5,15 +5,21 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const strip = b.option(bool, "strip", "Strip debug info from the binary");
 
-    // modules, leaves first; each lists what it may import
-    const rex_mod = b.createModule(.{
+    // The shared modules are for any Rex application. A package that depends
+    // on neorex gets one with `b.dependency("neorex", .{}).module("screen")`.
+    //
+    // Each may import only the others, so that they can move to a repository
+    // of their own. Zig refuses an import a module wasn't given here, and a
+    // relative import outside the module's own directory, so this wiring is
+    // what keeps them apart.
+    const rex_mod = b.addModule("rex", .{
         .root_source_file = b.path("src/rex/main.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
 
-    const term_mod = b.createModule(.{
+    const term_mod = b.addModule("term", .{
         .root_source_file = b.path("src/term/main.zig"),
         .target = target,
         .optimize = optimize,
@@ -21,7 +27,7 @@ pub fn build(b: *std.Build) void {
     });
 
     // a pane's process handing its terminal to another over a Unix socket
-    const handoff_mod = b.createModule(.{
+    const handoff_mod = b.addModule("handoff", .{
         .root_source_file = b.path("src/handoff/main.zig"),
         .target = target,
         .optimize = optimize,
@@ -29,6 +35,14 @@ pub fn build(b: *std.Build) void {
     });
     handoff_mod.addImport("term", term_mod);
 
+    // what a terminal shows: grids of cells, their colors, and drawing them
+    const screen_mod = b.addModule("screen", .{
+        .root_source_file = b.path("src/screen/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    // neorex's own modules, leaves first; each lists what it may import
     const msgpack_mod = b.createModule(.{
         .root_source_file = b.path("src/msgpack/main.zig"),
         .target = target,
@@ -36,12 +50,13 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
 
-    const screen_mod = b.createModule(.{
-        .root_source_file = b.path("src/screen/main.zig"),
+    const nvim_ui_mod = b.createModule(.{
+        .root_source_file = b.path("src/nvim_ui/main.zig"),
         .target = target,
         .optimize = optimize,
     });
-    screen_mod.addImport("msgpack", msgpack_mod);
+    nvim_ui_mod.addImport("msgpack", msgpack_mod);
+    nvim_ui_mod.addImport("screen", screen_mod);
 
     // what windows.lua tells the daemon, as plain data
     const lua_notes_mod = b.createModule(.{
@@ -67,7 +82,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     model_mod.addImport("rex", rex_mod);
-    model_mod.addImport("screen", screen_mod);
+    model_mod.addImport("nvim_ui", nvim_ui_mod);
     model_mod.addImport("lua_notes", lua_notes_mod);
 
     const exe = b.addExecutable(.{
@@ -85,8 +100,9 @@ pub fn build(b: *std.Build) void {
     exe.root_module.addImport("rex", rex_mod);
     exe.root_module.addImport("term", term_mod);
     exe.root_module.addImport("handoff", handoff_mod);
-    exe.root_module.addImport("msgpack", msgpack_mod);
     exe.root_module.addImport("screen", screen_mod);
+    exe.root_module.addImport("msgpack", msgpack_mod);
+    exe.root_module.addImport("nvim_ui", nvim_ui_mod);
     exe.root_module.addImport("nvim", nvim_mod);
     exe.root_module.addImport("lua_notes", lua_notes_mod);
     exe.root_module.addImport("model", model_mod);
@@ -133,8 +149,9 @@ pub fn build(b: *std.Build) void {
         .{ "rex", rex_mod },
         .{ "term", term_mod },
         .{ "handoff", handoff_mod },
-        .{ "msgpack", msgpack_mod },
         .{ "screen", screen_mod },
+        .{ "msgpack", msgpack_mod },
+        .{ "nvim_ui", nvim_ui_mod },
         .{ "lua_notes", lua_notes_mod },
         .{ "nvim", nvim_mod },
         .{ "model", model_mod },
@@ -169,6 +186,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     integration_mod.addImport("msgpack", msgpack_mod);
+    integration_mod.addImport("nvim_ui", nvim_ui_mod);
     integration_mod.addImport("screen", screen_mod);
     integration_mod.addImport("nvim", nvim_mod);
     integration_mod.addImport("lua_notes", lua_notes_mod);
@@ -211,6 +229,7 @@ pub fn build(b: *std.Build) void {
     });
     golden_mod.addImport("ghostty-vt", dep.module("ghostty-vt"));
     golden_mod.addImport("msgpack", msgpack_mod);
+    golden_mod.addImport("nvim_ui", nvim_ui_mod);
     golden_mod.addImport("screen", screen_mod);
     golden_mod.addImport("nvim", nvim_mod);
     golden_mod.addImport("lua_notes", lua_notes_mod);

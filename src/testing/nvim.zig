@@ -8,8 +8,8 @@ const nvim = @import("nvim");
 const test_options = @import("test_options");
 
 /// Starts `nvim --clean --embed -n`. Requests buffer in `buffer`.
-pub fn spawn(buffer: []u8) !nvim.Nvim {
-    return nvim.Nvim.spawn(testing.io, &.{ "nvim", "--clean", "--embed", "-n" }, buffer) catch |err| switch (err) {
+pub fn spawn(buffer: []u8) !nvim.Client {
+    return nvim.Client.spawn(testing.io, &.{ "nvim", "--clean", "--embed", "-n" }, buffer) catch |err| switch (err) {
         error.FileNotFound => notInstalled(),
         else => err,
     };
@@ -25,7 +25,7 @@ pub fn notInstalled() error{ SkipZigTest, NvimNotInstalled } {
 }
 
 /// Reads until the response to `id`, skipping other messages.
-pub fn waitResponse(nvim_client: *nvim.Nvim, id: u32) !nvim.rpc.Message.Response {
+pub fn waitResponse(nvim_client: *nvim.Client, id: u32) !nvim.rpc.Message.Response {
     while (true) {
         while (try nvim_client.next()) |msg| switch (msg) {
             .response => |r| if (r.id == id) return r,

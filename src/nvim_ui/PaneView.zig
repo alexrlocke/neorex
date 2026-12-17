@@ -1,5 +1,5 @@
 //! What one pane's terminal shows: a window's grid from the top left, the
-//! floats over it and, in the focused pane, the screen's floats and the
+//! floats over it and, in the focused pane, the editor floats and the
 //! message grid over the bottom rows. Remembers what it drew so each frame
 //! sends only what changed.
 //!
@@ -8,10 +8,8 @@
 
 const std = @import("std");
 const Writer = std.Io.Writer;
-const Grid = @import("Grid.zig");
+const screen = @import("screen");
 const Grids = @import("Grids.zig");
-const render = @import("render.zig");
-const Style = @import("Style.zig");
 
 const PaneView = @This();
 
@@ -25,20 +23,20 @@ drawn_grid: u32 = 0,
 drawn_size: [2]u32 = .{ 0, 0 },
 /// Message rows drawn over the bottom last frame.
 drawn_msg: u32 = 0,
-drawn_cursor: ?render.Cursor = null,
-/// The cursor's look drawn last: a mode change alone, such as `i` with
-/// nothing else on screen changing, must still reach the terminal. Only
-/// the pane with the cursor needs it.
-drawn_mode: ?Style.CursorMode = null,
+/// The cursor drawn last frame, along with its style. A mode change alone,
+/// such as pressing `i` with nothing else on screen changing, must still
+/// reach the terminal, so the style is compared too. Only the pane with the
+/// cursor needs this.
+drawn_cursor: ?screen.render.Cursor = null,
 /// The floats drawn last frame.
 drawn_floats: [Grids.max_floats]Rect = undefined,
 drawn_floats_len: u8 = 0,
 
-/// How a pane draws the screen's floats and messages.
+/// How a pane draws the editor floats and messages.
 pub const Opts = struct {
-    /// Draws the messages and the screen's floats.
+    /// Draws the messages and the editor floats.
     focused: bool = false,
-    /// The pane's top left on grid 1, which spans the Rex window: screen
+    /// The pane's top left on grid 1, which spans the Rex window: editor
     /// floats move by it, then into the pane.
     origin: [2]i32 = .{ 0, 0 },
     /// Editor floats shown elsewhere, with every float hanging from them.
@@ -52,15 +50,15 @@ pub const Rect = struct {
     col: i32,
     width: u32,
     height: u32,
-    on_screen: bool = false,
+    on_editor: bool = false,
     on_msg: bool = false,
     /// The editor float it hangs from, itself included; 0 if none.
     top: u32 = 0,
 
     fn rows(r: Rect, limit: u32) struct { u32, u32 } {
         const top: u32 = @intCast(std.math.clamp(r.row, 0, @as(i64, limit)));
-        const bot: u32 = @intCast(std.math.clamp(@as(i64, r.row) + r.height, 0, @as(i64, limit)));
-        return .{ top, bot };
+        const bottom: u32 = @intCast(std.math.clamp(@as(i64, r.row) + r.height, 0, @as(i64, limit)));
+        return .{ top, bottom };
     }
 };
 
@@ -87,23 +85,23 @@ pub fn resize(self: *PaneView, cols: u32, rows: u32) void {
 /// True if it wrote anything.
 pub fn frame(self: *PaneView, grids: *Grids, grid_id: ?u32, opts: Opts, w: *Writer) Writer.Error!bool {
     const focused = opts.focused;
-    const style = &grids.style;
-    style.clearBlends();
+    const palette = &grids.palette;
+    palette.clearBlends();
     const id = grid_id orelse 0;
-    const g: ?*Grid = if (grid_id) |i| grids.get(i) else null;
+    const g: ?*screen.Grid = if (grid_id) |i| grids.get(i) else null;
     const size: [2]u32 = if (g) |gr| .{ gr.width, gr.height } else .{ 0, 0 };
     if (id != self.drawn_grid or !std.mem.eql(u32, &size, &self.drawn_size)) self.full = true;
 
     // the message grid's rows that show, from the bottom
     const msg_total = if (focused) grids.msgRows() else 0;
     const msg_n = @min(msg_total, self.rows);
-    const msg: ?*Grid = if (msg_n > 0) grids.get(grids.msg_grid.?) else null;
+    const msg: ?*screen.Grid = if (msg_n > 0) grids.get(grids.msg_grid.?) else null;
     const msg_top = self.rows - msg_n;
     const grid_rows = @min(size[1], msg_top);
 
     var placed_buf: [Grids.max_floats]Grids.Placed = undefined;
     var rects_buf: [Grids.max_floats]Rect = undefined;
-    const rects = if (g != null) self.fitScreen(floatRects(grids, grids.floatsOver(id, focused, opts.skip, &placed_buf), &rects_buf), opts.origin, screenRows(grids)) else rects_buf[0..0];
+    const rects = if (g != null) self.fitEditorFloats(floatRects(grids, grids.floatsOver(id, focused, opts.skip, &placed_buf), &rects_buf), opts.origin, grid1Rows(grids)) else rects_buf[0..0];
     const floats_moved = !sameRects(rects, self.drawn_floats[0..self.drawn_floats_len]);
     var floats_changed = floats_moved;
     for (rects) |r| {
@@ -111,17 +109,16 @@ pub fn frame(self: *PaneView, grids: *Grids, grid_id: ?u32, opts: Opts, w: *Writ
         if (f.dirty.count() > 0 or f.scrolls_len > 0) floats_changed = true;
     }
 
-    const cur = self.cursorAt(grids, g, id, grid_rows, msg, msg_total, msg_n, rects);
+    const cur = styledCursor(grids, self.cursorAt(grids, g, id, grid_rows, msg, msg_total, msg_n, rects));
     const grid_changed = floats_changed or if (g) |gr| gr.dirty.count() > 0 or gr.scrolls_len > 0 else false;
     const msg_changed = if (msg) |m| m.dirty.count() > 0 or msg_n != self.drawn_msg else msg_n != self.drawn_msg;
-    const mode = style.cursorMode();
-    if (!self.full and !grid_changed and !msg_changed and std.meta.eql(cur, self.drawn_cursor) and (cur == null or std.meta.eql(mode, self.drawn_mode))) return false;
+    if (!self.full and !grid_changed and !msg_changed and sameCursor(cur, self.drawn_cursor)) return false;
 
-    try render.begin(w);
+    try screen.render.begin(w);
     var current: ?u32 = null;
     if (self.full) {
         // ED fills with the current background
-        try render.setHl(style, 0, w, &current);
+        try screen.render.setHighlight(palette, 0, w, &current);
         try w.writeAll("\x1b[2J");
         if (g) |gr| {
             gr.dirty.setAll();
@@ -146,58 +143,57 @@ pub fn frame(self: *PaneView, grids: *Grids, grid_id: ?u32, opts: Opts, w: *Writ
         // rows the messages covered last frame and no longer do
         const old_top = self.rows - @min(self.drawn_msg, self.rows);
         for (@min(old_top, msg_top)..msg_top) |r| {
-            if (r < grid_rows) gr.dirty.set(r) else try render.clearRow(style, @intCast(r), w, &current);
+            if (r < grid_rows) gr.dirty.set(r) else try screen.render.clearRow(palette, @intCast(r), w, &current);
         }
     } else {
         const old_top = self.rows - @min(self.drawn_msg, self.rows);
-        for (@min(old_top, msg_top)..msg_top) |r| try render.clearRow(style, @intCast(r), w, &current);
+        for (@min(old_top, msg_top)..msg_top) |r| try screen.render.clearRow(palette, @intCast(r), w, &current);
     }
     if (g) |gr| {
         var it = gr.dirty.iterator(.{});
         while (it.next()) |r| {
             if (r >= grid_rows) break;
             const row = gr.row(@intCast(r));
-            var line: [max_cols]Grid.Cell = undefined;
+            var line: [max_cols]screen.Grid.Cell = undefined;
             const shown = compose(grids, row, rects, @intCast(r), @min(self.cols, max_cols), &line);
-            try render.drawRow(shown, style, @intCast(r), self.cols, w, &current);
+            try screen.render.drawRow(shown, palette, @intCast(r), self.cols, w, &current);
         }
         gr.dirty.unsetAll();
     }
     if (msg) |m| if (self.full or msg_changed) {
         for (0..msg_n) |i| {
             const src: u32 = @intCast(msg_total - msg_n + i);
-            try render.drawRow(m.row(src), style, @intCast(msg_top + i), self.cols, w, &current);
+            try screen.render.drawRow(m.row(src), palette, @intCast(msg_top + i), self.cols, w, &current);
         }
     };
-    try render.end(style, cur, w);
+    try screen.render.end(cur, w);
 
     self.full = false;
     self.drawn_grid = id;
     self.drawn_size = size;
     self.drawn_msg = msg_n;
     self.drawn_cursor = cur;
-    self.drawn_mode = mode;
     @memcpy(self.drawn_floats[0..rects.len], rects);
     self.drawn_floats_len = @intCast(rects.len);
     return true;
 }
 
-fn screenRows(grids: *const Grids) u32 {
+fn grid1Rows(grids: *const Grids) u32 {
     return if (grids.get(1)) |g| g.height else 0;
 }
 
-/// Screen floats moved from grid 1 into the pane at `origin`, and kept
+/// Editor floats moved from grid 1 into the pane at `origin`, and kept
 /// inside it where they fit. Floats that go together move by the same
 /// amount, so they stay lined up: a float and those hanging from it, such
 /// as a border or a scrollbar, and floats that touch, such as a command
 /// line and the completion menu under it. Too big to fit, their top left
 /// shows, where the text starts. Message floats keep to the bottom, as the
 /// messages do.
-fn fitScreen(self: *const PaneView, rects: []Rect, origin: [2]i32, screen_rows: u32) []Rect {
+fn fitEditorFloats(self: *const PaneView, rects: []Rect, origin: [2]i32, grid1_rows: u32) []Rect {
     std.debug.assert(rects.len <= Grids.max_floats);
-    for (rects) |*r| if (r.on_screen) {
+    for (rects) |*r| if (r.on_editor) {
         if (r.on_msg) {
-            const up = @as(i32, @intCast(screen_rows)) - @as(i32, @intCast(self.rows));
+            const up = @as(i32, @intCast(grid1_rows)) - @as(i32, @intCast(self.rows));
             r.row = fitInto(r.row - up, r.height, self.rows);
             r.col = fitInto(r.col, r.width, self.cols);
             continue;
@@ -243,9 +239,9 @@ fn fitScreen(self: *const PaneView, rects: []Rect, origin: [2]i32, screen_rows: 
     return rects;
 }
 
-/// A screen float `fitScreen` may move with others.
+/// An editor float `fitEditorFloats` may move with others.
 fn movable(r: Rect) bool {
-    return r.on_screen and !r.on_msg;
+    return r.on_editor and !r.on_msg;
 }
 
 /// Hang from the same editor float, or overlap or touch.
@@ -275,8 +271,8 @@ pub fn drawnFloats(self: *const PaneView) []const Rect {
 /// Draws just floats `placed`, moved up and left by `origin`, over a blank
 /// terminal: a group shown in a Rex floating pane. True if it wrote anything.
 pub fn frameFloats(self: *PaneView, grids: *Grids, placed: []const Grids.Placed, origin: [2]i32, w: *Writer) Writer.Error!bool {
-    const style = &grids.style;
-    style.clearBlends();
+    const palette = &grids.palette;
+    palette.clearBlends();
     var rects_buf: [Grids.max_floats]Rect = undefined;
     const rects = floatRects(grids, placed, &rects_buf);
     for (rects) |*r| {
@@ -289,9 +285,9 @@ pub fn frameFloats(self: *PaneView, grids: *Grids, placed: []const Grids.Placed,
     const rows = @min(self.rows, max_rows);
     for (rects) |r| {
         const f = grids.get(r.grid).?;
-        const top, const bot = r.rows(rows);
+        const top, const bottom = r.rows(rows);
         if (f.scrolls_len > 0) {
-            for (top..bot) |i| dirty.set(i);
+            for (top..bottom) |i| dirty.set(i);
             continue;
         }
         var it = f.dirty.iterator(.{});
@@ -300,41 +296,57 @@ pub fn frameFloats(self: *PaneView, grids: *Grids, placed: []const Grids.Placed,
             if (tr >= 0 and tr < rows) dirty.set(@intCast(tr));
         }
     }
-    const cur = floatCursor(grids, rects, rows, self.cols);
-    const mode = style.cursorMode();
-    if (!self.full and dirty.count() == 0 and std.meta.eql(cur, self.drawn_cursor) and (cur == null or std.meta.eql(mode, self.drawn_mode))) return false;
+    const cur = styledCursor(grids, floatCursor(grids, rects, rows, self.cols));
+    if (!self.full and dirty.count() == 0 and sameCursor(cur, self.drawn_cursor)) return false;
 
-    try render.begin(w);
+    try screen.render.begin(w);
     var current: ?u32 = null;
     if (self.full) {
-        try render.setHl(style, 0, w, &current);
+        try screen.render.setHighlight(palette, 0, w, &current);
         try w.writeAll("\x1b[2J");
         dirty = .empty;
         for (rects) |r| {
-            const top, const bot = r.rows(rows);
-            for (top..bot) |i| dirty.set(i);
+            const top, const bottom = r.rows(rows);
+            for (top..bottom) |i| dirty.set(i);
         }
     }
     var it = dirty.iterator(.{});
     while (it.next()) |r| {
-        var line: [max_cols]Grid.Cell = undefined;
+        var line: [max_cols]screen.Grid.Cell = undefined;
         const shown = compose(grids, &.{}, rects, @intCast(r), @min(self.cols, max_cols), &line);
-        try render.drawRow(shown, style, @intCast(r), self.cols, w, &current);
+        try screen.render.drawRow(shown, palette, @intCast(r), self.cols, w, &current);
     }
-    try render.end(style, cur, w);
+    try screen.render.end(cur, w);
 
     self.full = false;
     self.drawn_grid = 0;
     self.drawn_size = .{ 0, 0 };
     self.drawn_cursor = cur;
-    self.drawn_mode = mode;
     @memcpy(self.drawn_floats[0..rects.len], rects);
     self.drawn_floats_len = @intCast(rects.len);
     return true;
 }
 
+/// The cursor at `pos` in the style Neovim wants now, or null if `pos` is
+/// null.
+fn styledCursor(grids: *const Grids, pos: ?screen.render.Cursor) ?screen.render.Cursor {
+    const p = pos orelse return null;
+    return grids.cursor.at(p.row, p.col);
+}
+
+/// Whether `a` and `b` draw the same cursor. Visibility is not compared:
+/// when Neovim only starts or stops being busy, the pane isn't redrawn, and
+/// the cursor shows or hides with the next frame that is.
+fn sameCursor(a: ?screen.render.Cursor, b: ?screen.render.Cursor) bool {
+    var x = a orelse return b == null;
+    var y = b orelse return false;
+    x.visible = true;
+    y.visible = true;
+    return std.meta.eql(x, y);
+}
+
 /// The cursor, if it's on one of the floats and inside the terminal.
-fn floatCursor(grids: *const Grids, rects: []const Rect, rows: u32, cols: u32) ?render.Cursor {
+fn floatCursor(grids: *const Grids, rects: []const Rect, rows: u32, cols: u32) ?screen.render.Cursor {
     for (rects) |r| if (grids.cursor_grid == r.grid) {
         const f = grids.get(r.grid).?;
         const row = @as(i64, r.row) + f.cursor_row;
@@ -347,16 +359,16 @@ fn floatCursor(grids: *const Grids, rects: []const Rect, rows: u32, cols: u32) ?
 
 /// Repeats the grid's scrolls if they stay clear of the messages and
 /// floats; else redraws the rows they moved.
-fn scrolls(self: *const PaneView, g: *Grid, grid_rows: u32, rects: []const Rect, w: *Writer) Writer.Error!void {
+fn scrolls(self: *const PaneView, g: *screen.Grid, grid_rows: u32, rects: []const Rect, w: *Writer) Writer.Error!void {
     const pending = g.pendingScrolls();
-    for (pending) |s| if (s.bot > grid_rows or underFloat(s, rects, grid_rows)) {
+    for (pending) |s| if (s.bottom > grid_rows or underFloat(s, rects, grid_rows)) {
         // one can't be repeated, so none are: the terminal must match each in turn
-        for (pending) |p| for (p.top..p.bot) |r| g.dirty.set(r);
+        for (pending) |p| for (p.top..p.bottom) |r| g.dirty.set(r);
         g.scrolls_len = 0;
         return;
     };
     _ = self;
-    try render.replayScrolls(g, w);
+    try screen.render.replayScrolls(g, w);
 }
 
 fn sameRects(a: []const Rect, b: []const Rect) bool {
@@ -365,17 +377,17 @@ fn sameRects(a: []const Rect, b: []const Rect) bool {
     return true;
 }
 
-fn underFloat(s: Grid.Scroll, rects: []const Rect, grid_rows: u32) bool {
+fn underFloat(s: screen.Grid.Scroll, rects: []const Rect, grid_rows: u32) bool {
     for (rects) |r| {
-        const top, const bot = r.rows(grid_rows);
-        if (top < s.bot and s.top < bot) return true;
+        const top, const bottom = r.rows(grid_rows);
+        if (top < s.bottom and s.top < bottom) return true;
     }
     return false;
 }
 
-fn markRows(g: *Grid, r: Rect, grid_rows: u32) void {
-    const top, const bot = r.rows(grid_rows);
-    for (top..bot) |i| g.dirty.set(i);
+fn markRows(g: *screen.Grid, r: Rect, grid_rows: u32) void {
+    const top, const bottom = r.rows(grid_rows);
+    for (top..bottom) |i| g.dirty.set(i);
 }
 
 /// The floats' rects, lowest first, leaving out empty ones.
@@ -384,7 +396,7 @@ fn floatRects(grids: *const Grids, placed: []const Grids.Placed, out: *[Grids.ma
     for (placed) |p| {
         const f = grids.get(p.grid) orelse continue;
         if (f.width == 0 or f.height == 0) continue;
-        out[n] = .{ .grid = p.grid, .row = p.row, .col = p.col, .width = f.width, .height = f.height, .on_screen = p.on_screen, .on_msg = p.on_msg, .top = p.top };
+        out[n] = .{ .grid = p.grid, .row = p.row, .col = p.col, .width = f.width, .height = f.height, .on_editor = p.on_editor, .on_msg = p.on_msg, .top = p.top };
         n += 1;
     }
     return out[0..n];
@@ -392,7 +404,7 @@ fn floatRects(grids: *const Grids, placed: []const Grids.Placed, out: *[Grids.ma
 
 /// Base row `row` at terminal row `r` with the floats over it, in `line`.
 /// Just `row` if no float covers it.
-fn compose(grids: *Grids, row: []const Grid.Cell, rects: []const Rect, r: u32, cols: u32, line: *[max_cols]Grid.Cell) []const Grid.Cell {
+fn compose(grids: *Grids, row: []const screen.Grid.Cell, rects: []const Rect, r: u32, cols: u32, line: *[max_cols]screen.Grid.Cell) []const screen.Grid.Cell {
     var width: usize = row.len;
     var covered = false;
     for (rects) |f| {
@@ -413,32 +425,32 @@ fn compose(grids: *Grids, row: []const Grid.Cell, rects: []const Rect, r: u32, c
         if (left >= width or skip >= src.len) continue;
         const n = @min(src.len - skip, width - left);
         // a wide char cut by the float's edges leaves a blank
-        if (left > 0 and line[left].len == 0) line[left - 1] = .{ .hl = line[left - 1].hl };
-        if (left + n < width and line[left + n].len == 0) line[left + n] = .{ .hl = line[left + n].hl };
-        for (src[skip..][0..n], left..) |cell, i| line[i] = blendCell(&grids.style, cell, line[0..width], i);
-        if (line[left].len == 0) line[left] = .{ .hl = line[left].hl };
+        if (left > 0 and line[left].len == 0) line[left - 1] = .{ .highlight = line[left - 1].highlight };
+        if (left + n < width and line[left + n].len == 0) line[left + n] = .{ .highlight = line[left + n].highlight };
+        for (src[skip..][0..n], left..) |cell, i| line[i] = blendCell(&grids.palette, cell, line[0..width], i);
+        if (line[left].len == 0) line[left] = .{ .highlight = line[left].highlight };
     }
     return line[0..width];
 }
 
 /// Float cell `cell` over `line[i]`. A blended blank lets the text under
 /// it show, unless that's half a wide char.
-fn blendCell(style: *Style, cell: Grid.Cell, line: []const Grid.Cell, i: usize) Grid.Cell {
-    if (style.attr(cell.hl).blend == 0) return cell;
+fn blendCell(palette: *screen.Palette, cell: screen.Grid.Cell, line: []const screen.Grid.Cell, i: usize) screen.Grid.Cell {
+    if (palette.attr(cell.highlight).blend == 0) return cell;
     const under = line[i];
     const wide = under.len == 0 or (i + 1 < line.len and line[i + 1].len == 0);
-    if (cell.len == 1 and cell.text[0] == ' ' and !wide) {
+    if (cell.len == 1 and cell.bytes[0] == ' ' and !wide) {
         var c = under;
-        c.hl = style.blendOver(cell.hl, under.hl, true);
+        c.highlight = palette.blendOver(cell.highlight, under.highlight, true);
         return c;
     }
     var c = cell;
-    c.hl = style.blendOver(cell.hl, under.hl, false);
+    c.highlight = palette.blendOver(cell.highlight, under.highlight, false);
     return c;
 }
 
 /// Where the cursor shows in this pane, if it does.
-fn cursorAt(self: *const PaneView, grids: *const Grids, g: ?*Grid, id: u32, grid_rows: u32, msg: ?*Grid, msg_total: u32, msg_n: u32, rects: []const Rect) ?render.Cursor {
+fn cursorAt(self: *const PaneView, grids: *const Grids, g: ?*screen.Grid, id: u32, grid_rows: u32, msg: ?*screen.Grid, msg_total: u32, msg_n: u32, rects: []const Rect) ?screen.render.Cursor {
     for (rects) |r| if (grids.cursor_grid == r.grid) {
         const f = grids.get(r.grid).?;
         const row = @as(i64, r.row) + f.cursor_row;
@@ -459,19 +471,19 @@ fn cursorAt(self: *const PaneView, grids: *const Grids, g: ?*Grid, id: u32, grid
 
 const testing = std.testing;
 
-test "screen floats move into the pane and stay inside it" {
+test "editor floats move into the pane and stay inside it" {
     const view: PaneView = .init(20, 10);
     var rects = [_]Rect{
-        // over the pane at 0, 30 of a wider screen
-        .{ .grid = 3, .row = 2, .col = 35, .width = 4, .height = 2, .on_screen = true },
+        // over the pane at 0, 30 of a wider grid 1
+        .{ .grid = 3, .row = 2, .col = 35, .width = 4, .height = 2, .on_editor = true },
         // past its right edge: moved back in
-        .{ .grid = 4, .row = 0, .col = 70, .width = 8, .height = 1, .on_screen = true },
+        .{ .grid = 4, .row = 0, .col = 70, .width = 8, .height = 1, .on_editor = true },
         // over a window: left alone
         .{ .grid = 5, .row = 1, .col = 1, .width = 2, .height = 1 },
         // on the messages: kept to the bottom
-        .{ .grid = 6, .row = 25, .col = 2, .width = 5, .height = 3, .on_screen = true, .on_msg = true },
+        .{ .grid = 6, .row = 25, .col = 2, .width = 5, .height = 3, .on_editor = true, .on_msg = true },
     };
-    _ = view.fitScreen(&rects, .{ 0, 30 }, 30);
+    _ = view.fitEditorFloats(&rects, .{ 0, 30 }, 30);
     try testing.expectEqual(@as(i32, 2), rects[0].row);
     try testing.expectEqual(@as(i32, 5), rects[0].col);
     try testing.expectEqual(@as(i32, 12), rects[1].col);
@@ -481,19 +493,19 @@ test "screen floats move into the pane and stay inside it" {
 }
 
 test "a command line and its menu move into a narrow pane together" {
-    // a pane 40 wide at column 40 of an 80 wide screen
+    // a pane 40 wide at column 40 of an 80 wide grid 1
     const view: PaneView = .init(40, 20);
     var rects = [_]Rect{
         // noice's box, wider than the pane, and its text inside the border
-        .{ .grid = 3, .row = 2, .col = 8, .width = 64, .height = 3, .on_screen = true, .top = 3 },
-        .{ .grid = 4, .row = 3, .col = 10, .width = 60, .height = 1, .on_screen = true, .top = 3 },
+        .{ .grid = 3, .row = 2, .col = 8, .width = 64, .height = 3, .on_editor = true, .top = 3 },
+        .{ .grid = 4, .row = 3, .col = 10, .width = 60, .height = 1, .on_editor = true, .top = 3 },
         // blink's menu over the box's bottom border, and its scrollbar
-        .{ .grid = 5, .row = 4, .col = 8, .width = 39, .height = 10, .on_screen = true, .top = 5 },
-        .{ .grid = 6, .row = 4, .col = 47, .width = 1, .height = 10, .on_screen = true, .top = 5 },
+        .{ .grid = 5, .row = 4, .col = 8, .width = 39, .height = 10, .on_editor = true, .top = 5 },
+        .{ .grid = 6, .row = 4, .col = 47, .width = 1, .height = 10, .on_editor = true, .top = 5 },
         // a notification far off: on its own
-        .{ .grid = 7, .row = 18, .col = 75, .width = 4, .height = 1, .on_screen = true, .top = 7 },
+        .{ .grid = 7, .row = 18, .col = 75, .width = 4, .height = 1, .on_editor = true, .top = 7 },
     };
-    _ = view.fitScreen(&rects, .{ 0, 40 }, 24);
+    _ = view.fitEditorFloats(&rects, .{ 0, 40 }, 24);
     // too wide: the left edge shows, everything moved alike
     try testing.expectEqual(@as(i32, 0), rects[0].col);
     try testing.expectEqual(@as(i32, 2), rects[1].col);
@@ -509,10 +521,10 @@ test "a scrollbar stays on its menu when the menu is moved in" {
     const view: PaneView = .init(30, 10);
     var rects = [_]Rect{
         // past the right edge
-        .{ .grid = 3, .row = 1, .col = 25, .width = 10, .height = 4, .on_screen = true, .top = 3 },
-        .{ .grid = 4, .row = 1, .col = 35, .width = 1, .height = 4, .on_screen = true, .top = 3 },
+        .{ .grid = 3, .row = 1, .col = 25, .width = 10, .height = 4, .on_editor = true, .top = 3 },
+        .{ .grid = 4, .row = 1, .col = 35, .width = 1, .height = 4, .on_editor = true, .top = 3 },
     };
-    _ = view.fitScreen(&rects, .{ 0, 0 }, 10);
+    _ = view.fitEditorFloats(&rects, .{ 0, 0 }, 10);
     try testing.expectEqual(@as(i32, 19), rects[0].col);
     try testing.expectEqual(@as(i32, 29), rects[1].col);
 }
@@ -537,7 +549,7 @@ test "frameFloats draws a group on its own and the cursor in it" {
     defer out.deinit();
     try testing.expect(try view.frameFloats(&gs, &placed, .{ 10, 20 }, &out.writer));
     try testing.expect(std.mem.indexOf(u8, out.written(), "a") != null);
-    try testing.expectEqual(render.Cursor{ .row = 1, .col = 2 }, view.drawn_cursor.?);
+    try testing.expectEqual(screen.render.Cursor{ .row = 1, .col = 2 }, view.drawn_cursor.?);
     try testing.expectEqual(@as(usize, 2), view.drawnFloats().len);
     // nothing changed: nothing drawn
     gs.grids.getPtr(3).?.dirty.unsetAll();
@@ -551,9 +563,9 @@ test "a mode change alone redraws the cursor's shape" {
     try gs.grids.put(testing.allocator, 2, .{});
     try gs.grids.getPtr(2).?.resize(testing.allocator, 6, 2);
     gs.cursor_grid = 2;
-    gs.style.cursor_style_enabled = true;
-    try gs.style.cursor_modes.append(testing.allocator, .{ .shape = .block });
-    try gs.style.cursor_modes.append(testing.allocator, .{ .shape = .vertical });
+    gs.cursor.style_enabled = true;
+    try gs.cursor.modes.append(testing.allocator, .{ .shape = .block });
+    try gs.cursor.modes.append(testing.allocator, .{ .shape = .bar });
     var view: PaneView = .init(6, 2);
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
@@ -563,14 +575,19 @@ test "a mode change alone redraws the cursor's shape" {
     // insert mode with nothing else changing, as with no statusline or
     // 'showmode': still a bar
     out.clearRetainingCapacity();
-    gs.style.mode_idx = 1;
+    gs.cursor.mode_idx = 1;
     try testing.expect(try view.frame(&gs, 2, .{}, &out.writer));
     try testing.expect(std.mem.indexOf(u8, out.written(), "\x1b[6 q") != null);
     try testing.expect(!try view.frame(&gs, 2, .{}, &out.writer));
 
+    // busy alone waits for the next frame that draws, as it always has
+    gs.cursor.busy = true;
+    try testing.expect(!try view.frame(&gs, 2, .{}, &out.writer));
+    gs.cursor.busy = false;
+
     // a pane without the cursor has nothing to show for it
     gs.cursor_grid = 3;
     try testing.expect(try view.frame(&gs, 2, .{}, &out.writer));
-    gs.style.mode_idx = 0;
+    gs.cursor.mode_idx = 0;
     try testing.expect(!try view.frame(&gs, 2, .{}, &out.writer));
 }

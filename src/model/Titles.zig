@@ -63,8 +63,9 @@ pub fn forget(self: *Titles, gpa: Allocator, win: i64) void {
 /// Reads the window that holds our panes, `w`, from a Rex view: the
 /// window's label, and the launching pane's label. Set `label_landing` if
 /// the view may still show the window's label from before our last change
-/// to it, as `rex.Session.windowLabelLanding` reports. The window's label
-/// is then skipped, so our own old label isn't taken for one the user gave.
+/// to it, as the daemon's `Session.windowLabelLanding` reports. The
+/// window's label is then skipped, so our own old label isn't taken for one
+/// the user gave.
 pub fn readWindow(self: *Titles, gpa: Allocator, panes: *const Panes, w: std.json.Value, label_landing: bool) void {
     const id = rex.json.getStr(w, "window_id") orelse return;
     if (id.len != 43) return;
