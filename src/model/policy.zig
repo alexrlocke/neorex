@@ -14,7 +14,8 @@ const Allocator = std.mem.Allocator;
 const Pane = @import("Pane.zig");
 const Panes = @import("Panes.zig");
 const WindowChanges = @import("WindowChanges.zig");
-const Grids = @import("nvim_ui").Grids;
+const Editor = @import("Editor.zig");
+const nvim_ui = @import("nvim_ui");
 
 /// What matching panes to Neovim's windows calls for, after a flush.
 pub const Reconcile = struct {
@@ -43,7 +44,7 @@ pub const Reconcile = struct {
 /// window is reopening, when the pane waits for its replacement; ordinary
 /// windows are made external, and external ones get a pane. Marks closed
 /// panes `.window_closed` and gives a waiting pane its window.
-pub fn reconcile(gpa: Allocator, panes: *Panes, grids: *const Grids, changes: *WindowChanges) !Reconcile {
+pub fn reconcile(gpa: Allocator, panes: *Panes, grids: *const nvim_ui.Grids, changes: *WindowChanges) !Reconcile {
     var out: Reconcile = .{};
     errdefer out.deinit(gpa);
 
@@ -94,7 +95,7 @@ fn waitingPane(panes: *const Panes) ?*Pane {
 /// but Neovim draws the cursor in the current window regardless, so it
 /// counts as entered. Floats that only show the cursor, as noice's command
 /// line does, aren't focusable, and the popup menu (window -1) never holds it.
-pub fn enteredWithoutWinEnter(grids: *const Grids, entered: []const i64) ?i64 {
+pub fn enteredWithoutWinEnter(grids: *const nvim_ui.Grids, entered: []const i64) ?i64 {
     const w = grids.winOn(grids.cursor_grid) orelse return null;
     if (w.kind != .float or !w.float.focusable or w.win < 0) return null;
     if (std.mem.indexOfScalar(i64, entered, w.win) != null) return null;
@@ -126,6 +127,30 @@ pub fn focus(panes: *const Panes, told: bool, waited: bool) Focus {
     return .{ .tell = any };
 }
 
+/// What the user focusing one of our panes in Rex calls for in Neovim.
+pub const RexFocus = union(enum) {
+    /// A floating pane: make this float current, the one in it that takes
+    /// focus.
+    float: i64,
+    /// A tiled pane: make its window current.
+    pane: *Pane,
+};
+
+/// The user focused Rex block `block`: the Neovim window to make current,
+/// or null if the block isn't ours or its window is current already.
+pub fn rexFocus(panes: *const Panes, grids: *const nvim_ui.Grids, editor: *const Editor, block: []const u8) ?RexFocus {
+    const p = panes.byBlock(block) orelse return null;
+    if (p.layer) |*l| {
+        // clicked into a floating pane: into one of its floats, if not there
+        if (editor.current_float != 0 and panes.byFloat(grids, editor.current_float) == p) return null;
+        return .{ .float = nvim_ui.FloatGroups.focusableWin(grids, &l.group) orelse return null };
+    }
+    const win = p.neovim_window_handle orelse return null;
+    // back from a float to the window under it counts as a move
+    if (win == editor.current_win and editor.current_float == 0) return null;
+    return .{ .pane = p };
+}
+
 const testing = std.testing;
 
 /// A pane in a test: its window (0 for none), whether its terminal is
@@ -151,14 +176,14 @@ fn testPanes(specs: []const TestPane) !Panes {
 }
 
 /// Neovim's windows as a flush left them, one grid each.
-fn testGrids(wins: []const Grids.Win) !Grids {
-    var grids: Grids = .{};
+fn testGrids(wins: []const nvim_ui.Grids.Win) !nvim_ui.Grids {
+    var grids: nvim_ui.Grids = .{};
     errdefer grids.deinit(testing.allocator);
     for (wins, 2..) |w, grid| try grids.wins.put(testing.allocator, @intCast(grid), w);
     return grids;
 }
 
-fn ext(win: i64) Grids.Win {
+fn ext(win: i64) nvim_ui.Grids.Win {
     return .{ .win = win, .kind = .external };
 }
 
@@ -166,7 +191,7 @@ test reconcile {
     const cases = [_]struct {
         name: []const u8,
         panes: []const TestPane,
-        wins: []const Grids.Win,
+        wins: []const nvim_ui.Grids.Win,
         reopening: []const i64 = &.{},
         closing: []const i64 = &.{},
         want_gone: []const i64 = &.{},
@@ -315,11 +340,11 @@ test focus {
 }
 
 test enteredWithoutWinEnter {
-    const float: Grids.Win = .{ .win = 1003, .kind = .float };
+    const float: nvim_ui.Grids.Win = .{ .win = 1003, .kind = .float };
     const cases = [_]struct {
         name: []const u8,
         /// The window the cursor's grid shows; null for grid 1.
-        cursor: ?Grids.Win,
+        cursor: ?nvim_ui.Grids.Win,
         entered: []const i64 = &.{},
         want: ?i64,
     }{
@@ -336,5 +361,68 @@ test enteredWithoutWinEnter {
         defer grids.deinit(testing.allocator);
         grids.cursor_grid = if (c.cursor != null) 3 else 1;
         try testing.expectEqual(c.want, enteredWithoutWinEnter(&grids, c.entered));
+    }
+}
+
+test "rexFocus: a tiled pane" {
+    const block = "block:01a1891d-7ec1-77ef-b35e-a77e39f0e0e1";
+    const cases = [_]struct {
+        name: []const u8,
+        /// The block focused. Window 1001's pane is in `block`.
+        block: []const u8 = block,
+        editor: Editor,
+        /// The window whose pane to make current, or null for nothing.
+        want: ?i64,
+    }{
+        .{ .name = "another window is current: make this one current", .editor = .{ .current_win = 1000 }, .want = 1001 },
+        .{ .name = "its window is current already", .editor = .{ .current_win = 1001 }, .want = null },
+        .{ .name = "back from a float over its window counts as a move", .editor = .{ .current_win = 1001, .current_float = 1005 }, .want = 1001 },
+        .{ .name = "not one of our blocks", .block = "block:01a1891d-7ec1-77ef-b35e-a77e39f0e0e2", .editor = .{ .current_win = 1000 }, .want = null },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.name});
+        var panes = try testPanes(&.{ .{ .win = 1000 }, .{ .win = 1001 } });
+        defer panes.deinit(testing.allocator);
+        panes.list.items[1].rex_block = block.*;
+        const grids: nvim_ui.Grids = .{};
+        const got = rexFocus(&panes, &grids, &c.editor, c.block);
+        try testing.expectEqual(c.want, if (got) |g| g.pane.neovim_window_handle.? else null);
+    }
+}
+
+test "rexFocus: a floating pane" {
+    const block = "block:01a1891d-7ec1-77ef-b35e-a77e39f0e0e1";
+    const cases = [_]struct {
+        name: []const u8,
+        editor: Editor,
+        /// The float to make current, or null for nothing.
+        want: ?i64,
+    }{
+        .{ .name = "from outside: into its float that takes focus", .editor = .{ .current_win = 1000 }, .want = 1004 },
+        .{ .name = "already in its box", .editor = .{ .current_win = 1000, .current_float = 1002 }, .want = null },
+        .{ .name = "already in its input", .editor = .{ .current_win = 1000, .current_float = 1004 }, .want = null },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.name});
+        const gpa = testing.allocator;
+        // a picker: an unfocusable box, and its input on it
+        var grids: nvim_ui.Grids = .{};
+        defer grids.deinit(gpa);
+        for ([_]struct { u32, i64, nvim_ui.Grids.Float }{
+            .{ 3, 1002, .{ .focusable = false, .editor_pos = .{ 4, 10 } } },
+            .{ 4, 1004, .{ .anchor_grid = 3, .row = 1, .col = 1 } },
+        }) |f| {
+            try grids.grids.put(gpa, f[0], .{});
+            try grids.grids.getPtr(f[0]).?.resize(gpa, 20, 5);
+            try grids.wins.put(gpa, f[0], .{ .win = f[1], .kind = .float, .float = f[2] });
+        }
+        var buf: [nvim_ui.FloatGroups.max_groups]nvim_ui.FloatGroups.Group = undefined;
+        const groups = nvim_ui.FloatGroups.find(&grids, &.{1004}, &buf);
+        var panes: Panes = .{};
+        defer panes.deinit(gpa);
+        (try panes.addForGroup(gpa, groups[0])).rex_block = block.*;
+
+        const got = rexFocus(&panes, &grids, &c.editor, block);
+        try testing.expectEqual(c.want, if (got) |g| g.float else null);
     }
 }

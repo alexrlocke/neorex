@@ -22,8 +22,12 @@ pub const Editor = @import("Editor.zig");
 pub const WindowChanges = @import("WindowChanges.zig");
 /// The name of each pane and of the tab, and what to put back on exit.
 pub const Titles = @import("Titles.zig");
-/// The sizes of panes and their windows.
+/// The sizes of panes and their windows, where new ones open, and how Rex's
+/// borders move when Neovim resizes a window.
 pub const sizing = @import("sizing.zig");
+/// Converting between Neovim's cells on grid 1 and Rex's fractions of its
+/// window.
+pub const geometry = @import("geometry.zig");
 /// The decisions: each reads the model and says what Daemon should do.
 pub const policy = @import("policy.zig");
 

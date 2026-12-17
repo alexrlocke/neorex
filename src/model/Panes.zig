@@ -4,7 +4,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Pane = @import("Pane.zig");
-const FloatGroups = @import("nvim_ui").FloatGroups;
+const nvim_ui = @import("nvim_ui");
 
 const Panes = @This();
 
@@ -33,7 +33,7 @@ pub fn addForWindow(self: *Panes, gpa: Allocator, win: Pane.NeovimWindowHandle) 
 }
 
 /// Adds a floating pane for group `g`, with the next id.
-pub fn addForGroup(self: *Panes, gpa: Allocator, g: FloatGroups.Group) !*Pane {
+pub fn addForGroup(self: *Panes, gpa: Allocator, g: nvim_ui.FloatGroups.Group) !*Pane {
     const p = try self.add(gpa, Pane.fromGroup(self.next_id, g));
     self.next_id += 1;
     return p;
@@ -69,6 +69,29 @@ pub fn byBlock(self: *const Panes, block: []const u8) ?*Pane {
 pub fn byLayerKey(self: *const Panes, key: i64) ?*Pane {
     for (self.list.items) |*p| if (p.layer) |l| if (l.group.key == key) return p;
     return null;
+}
+
+/// The floating pane showing float `win`, if one does.
+pub fn byFloat(self: *const Panes, grids: *const nvim_ui.Grids, win: i64) ?*Pane {
+    const top = grids.topOf(win) orelse return null;
+    for (self.list.items) |*p| if (p.layer) |*l| if (l.group.hasTop(top)) return p;
+    return null;
+}
+
+/// The pane showing Neovim's current window, `current_win`. Before setup,
+/// when it's 0, the pane `neorex` was run in.
+pub fn focused(self: *const Panes, current_win: i64) ?*Pane {
+    if (current_win == 0) return self.byId(Pane.startup_id);
+    return self.byWin(current_win);
+}
+
+/// Whether a pane other than `id` shows an ordinary window, or will once
+/// Rex makes it.
+pub fn hasTiledBesides(self: *const Panes, id: u32) bool {
+    for (self.list.items) |q| {
+        if (q.id != id and q.closing != .request_failed and q.layer == null) return true;
+    }
+    return false;
 }
 
 const testing = std.testing;

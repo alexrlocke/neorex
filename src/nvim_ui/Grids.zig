@@ -119,6 +119,15 @@ pub fn winOn(self: *const Grids, grid: u32) ?Win {
     return self.wins.get(grid);
 }
 
+/// The editor float that float `win` hangs from, as a grid id. That is the
+/// float itself when it's an editor float. Null if `win` has no grid, or
+/// hangs from no editor float.
+pub fn topOf(self: *const Grids, win: i64) ?u32 {
+    const grid = self.gridOf(win) orelse return null;
+    const top = (self.place(grid) orelse return null).top;
+    return if (top == 0) null else top;
+}
+
 /// The floats over grid `base`, and the editor floats too if `include_editor`
 /// (floats on grid 1 and the message grid), lowest first. Floats hanging
 /// from an editor float in `skip` are left out.

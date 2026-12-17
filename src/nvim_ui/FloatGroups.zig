@@ -177,6 +177,20 @@ pub fn members(grids: *const Grids, g: *const Group, out: *[Grids.max_floats]Gri
     return placed;
 }
 
+/// The float in group `g` that takes focus, such as a picker's input. When
+/// more than one can, the highest wins, as the input stacks above its box.
+/// Null if none can.
+pub fn focusableWin(grids: *const Grids, g: *const Group) ?i64 {
+    var best: ?Grids.Win = null;
+    for (grids.wins.keys(), grids.wins.values()) |id, w| {
+        if (w.kind != .float or !w.float.focusable) continue;
+        const top = (grids.place(id) orelse continue).top;
+        if (top == 0 or !g.hasTop(top)) continue;
+        if (best == null or w.float.zindex > best.?.float.zindex) best = w;
+    }
+    return if (best) |w| w.win else null;
+}
+
 const testing = std.testing;
 
 fn addFloat(gs: *Grids, grid: u32, win: i64, w: u32, h: u32, f: Grids.Float) !void {
@@ -309,4 +323,54 @@ test "a picker's unfocusable border windows join it" {
     const groups = find(&gs, &.{1071}, &buf);
     try testing.expectEqual(1, groups.len);
     try testing.expectEqual(@as(usize, 2), groups[0].tops_len);
+}
+
+/// A picker, an unfocusable box with a list on it and its input above the
+/// list, and a notification, which nothing in can take focus.
+fn addPickerAndNotification(gs: *Grids) !void {
+    try addFloat(gs, 3, 1002, 60, 20, .{ .focusable = false, .editor_pos = .{ 4, 10 } });
+    try addFloat(gs, 4, 1004, 58, 1, .{ .anchor_grid = 3, .row = 1, .col = 1, .zindex = 60 });
+    try addFloat(gs, 5, 1005, 58, 16, .{ .anchor_grid = 3, .row = 3, .col = 1 });
+    try addFloat(gs, 6, 1006, 30, 6, .{ .focusable = false, .editor_pos = .{ 0, 100 } });
+}
+
+test focusableWin {
+    const cases = [_]struct {
+        name: []const u8,
+        /// The group, by index, among those `find` gives with the input entered.
+        group: usize,
+        want: ?i64,
+    }{
+        .{ .name = "a picker: its input, the highest that can", .group = 0, .want = 1004 },
+        .{ .name = "a notification: none", .group = 1, .want = null },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.name});
+        var gs: Grids = .{};
+        defer gs.deinit(testing.allocator);
+        try addPickerAndNotification(&gs);
+        var buf: [max_groups]Group = undefined;
+        const groups = find(&gs, &.{1004}, &buf);
+        try testing.expectEqual(2, groups.len);
+        try testing.expectEqual(c.want, focusableWin(&gs, &groups[c.group]));
+    }
+}
+
+test "Grids.topOf" {
+    const cases = [_]struct {
+        name: []const u8,
+        win: i64,
+        want: ?u32,
+    }{
+        .{ .name = "an editor float is its own", .win = 1002, .want = 3 },
+        .{ .name = "a float hanging from one", .win = 1005, .want = 3 },
+        .{ .name = "a window with no grid", .win = 9999, .want = null },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.name});
+        var gs: Grids = .{};
+        defer gs.deinit(testing.allocator);
+        try addPickerAndNotification(&gs);
+        try testing.expectEqual(c.want, gs.topOf(c.win));
+    }
 }
