@@ -54,6 +54,8 @@ pub const Rect = struct {
     on_msg: bool = false,
     /// The editor float it hangs from, itself included; 0 if none.
     top: u32 = 0,
+    /// The float at the bottom of its stack, itself included; 0 if none.
+    base: u32 = 0,
 
     fn rows(r: Rect, limit: u32) struct { u32, u32 } {
         const top: u32 = @intCast(std.math.clamp(r.row, 0, @as(i64, limit)));
@@ -101,7 +103,7 @@ pub fn frame(self: *PaneView, grids: *Grids, grid_id: ?u32, opts: Opts, w: *Writ
 
     var placed_buf: [Grids.max_floats]Grids.Placed = undefined;
     var rects_buf: [Grids.max_floats]Rect = undefined;
-    const rects = if (g != null) self.fitEditorFloats(floatRects(grids, grids.floatsOver(id, focused, opts.skip, &placed_buf), &rects_buf), opts.origin, grid1Rows(grids)) else rects_buf[0..0];
+    const rects = if (g != null) self.fitFloats(floatRects(grids, grids.floatsOver(id, focused, opts.skip, &placed_buf), &rects_buf), opts.origin, grid1Rows(grids)) else rects_buf[0..0];
     const floats_moved = !sameRects(rects, self.drawn_floats[0..self.drawn_floats_len]);
     var floats_changed = floats_moved;
     for (rects) |r| {
@@ -182,14 +184,19 @@ fn grid1Rows(grids: *const Grids) u32 {
     return if (grids.get(1)) |g| g.height else 0;
 }
 
-/// Editor floats moved from grid 1 into the pane at `origin`, and kept
-/// inside it where they fit. Floats that go together move by the same
-/// amount, so they stay lined up: a float and those hanging from it, such
-/// as a border or a scrollbar, and floats that touch, such as a command
-/// line and the completion menu under it. Too big to fit, their top left
-/// shows, where the text starts. Message floats keep to the bottom, as the
-/// messages do.
-fn fitEditorFloats(self: *const PaneView, rects: []Rect, origin: [2]i32, grid1_rows: u32) []Rect {
+/// Floats kept inside the pane where they fit, as Neovim keeps them inside
+/// its screen. Editor floats first move from grid 1 into the pane at
+/// `origin`; floats over the window are in its cells already. Neovim's
+/// screen spans the Rex window, so a float at the cursor, such as LSP
+/// hover, opens toward the next pane when it fits there, and is moved back
+/// across. Never up or down: Neovim fits hover to the window's height
+/// itself, and a completion menu moved up would cover the line being typed.
+/// Floats that go together move by the same amount, so they stay lined
+/// up: a float and those hanging from it, such as a border or a
+/// scrollbar, and editor floats that touch, such as a command line and the
+/// completion menu under it. Too big to fit, their top left shows, where
+/// the text starts. Message floats keep to the bottom, as the messages do.
+fn fitFloats(self: *const PaneView, rects: []Rect, origin: [2]i32, grid1_rows: u32) []Rect {
     std.debug.assert(rects.len <= Grids.max_floats);
     for (rects) |*r| if (r.on_editor) {
         if (r.on_msg) {
@@ -229,7 +236,8 @@ fn fitEditorFloats(self: *const PaneView, rects: []Rect, origin: [2]i32, grid1_r
             bottom = @max(bottom, @as(i64, m.row) + m.height);
             right = @max(right, @as(i64, m.col) + m.width);
         };
-        const down = fitStart(top, bottom - top, self.rows) - top;
+        // a set is all on the editor or all over the window, as `together` joins them
+        const down = if (r.on_editor) fitStart(top, bottom - top, self.rows) - top else 0;
         const across = fitStart(left, right - left, self.cols) - left;
         for (rects, 0..) |*m, k| if (set[k] == i) {
             m.row = @intCast(m.row + down);
@@ -239,14 +247,19 @@ fn fitEditorFloats(self: *const PaneView, rects: []Rect, origin: [2]i32, grid1_r
     return rects;
 }
 
-/// An editor float `fitEditorFloats` may move with others.
+/// A float `fitFloats` may move with others.
 fn movable(r: Rect) bool {
-    return r.on_editor and !r.on_msg;
+    return !r.on_msg;
 }
 
-/// Hang from the same editor float, or overlap or touch.
+/// In one stack, as a menu and its scrollbar, or editor floats that
+/// overlap or touch. Floats over a window that only touch stay apart: a
+/// hover moved in leaves the floats a plugin keeps down the window's edge,
+/// as a scrollbar, where they are.
 fn together(a: Rect, b: Rect) bool {
     if (a.top != 0 and a.top == b.top) return true;
+    if (a.base != 0 and a.base == b.base) return true;
+    if (!a.on_editor or !b.on_editor) return false;
     return a.row <= @as(i64, b.row) + b.height and b.row <= @as(i64, a.row) + a.height and
         a.col <= @as(i64, b.col) + b.width and b.col <= @as(i64, a.col) + a.width;
 }
@@ -396,7 +409,7 @@ fn floatRects(grids: *const Grids, placed: []const Grids.Placed, out: *[Grids.ma
     for (placed) |p| {
         const f = grids.get(p.grid) orelse continue;
         if (f.width == 0 or f.height == 0) continue;
-        out[n] = .{ .grid = p.grid, .row = p.row, .col = p.col, .width = f.width, .height = f.height, .on_editor = p.on_editor, .on_msg = p.on_msg, .top = p.top };
+        out[n] = .{ .grid = p.grid, .row = p.row, .col = p.col, .width = f.width, .height = f.height, .on_editor = p.on_editor, .on_msg = p.on_msg, .top = p.top, .base = p.base };
         n += 1;
     }
     return out[0..n];
@@ -478,12 +491,12 @@ test "editor floats move into the pane and stay inside it" {
         .{ .grid = 3, .row = 2, .col = 35, .width = 4, .height = 2, .on_editor = true },
         // past its right edge: moved back in
         .{ .grid = 4, .row = 0, .col = 70, .width = 8, .height = 1, .on_editor = true },
-        // over a window: left alone
+        // over a window, inside the pane: left alone
         .{ .grid = 5, .row = 1, .col = 1, .width = 2, .height = 1 },
         // on the messages: kept to the bottom
         .{ .grid = 6, .row = 25, .col = 2, .width = 5, .height = 3, .on_editor = true, .on_msg = true },
     };
-    _ = view.fitEditorFloats(&rects, .{ 0, 30 }, 30);
+    _ = view.fitFloats(&rects, .{ 0, 30 }, 30);
     try testing.expectEqual(@as(i32, 2), rects[0].row);
     try testing.expectEqual(@as(i32, 5), rects[0].col);
     try testing.expectEqual(@as(i32, 12), rects[1].col);
@@ -505,7 +518,7 @@ test "a command line and its menu move into a narrow pane together" {
         // a notification far off: on its own
         .{ .grid = 7, .row = 18, .col = 75, .width = 4, .height = 1, .on_editor = true, .top = 7 },
     };
-    _ = view.fitEditorFloats(&rects, .{ 0, 40 }, 24);
+    _ = view.fitFloats(&rects, .{ 0, 40 }, 24);
     // too wide: the left edge shows, everything moved alike
     try testing.expectEqual(@as(i32, 0), rects[0].col);
     try testing.expectEqual(@as(i32, 2), rects[1].col);
@@ -524,9 +537,38 @@ test "a scrollbar stays on its menu when the menu is moved in" {
         .{ .grid = 3, .row = 1, .col = 25, .width = 10, .height = 4, .on_editor = true, .top = 3 },
         .{ .grid = 4, .row = 1, .col = 35, .width = 1, .height = 4, .on_editor = true, .top = 3 },
     };
-    _ = view.fitEditorFloats(&rects, .{ 0, 0 }, 10);
+    _ = view.fitFloats(&rects, .{ 0, 0 }, 10);
     try testing.expectEqual(@as(i32, 19), rects[0].col);
     try testing.expectEqual(@as(i32, 29), rects[1].col);
+}
+
+test "a hover at the cursor that runs into the next pane moves back inside its own" {
+    // a pane 56 wide, with another to its right
+    const view: PaneView = .init(56, 40);
+    var rects = [_]Rect{
+        // LSP hover under the cursor at column 26, no wider than the window,
+        // opened rightwards as Neovim's screen has room there
+        .{ .grid = 4, .row = 13, .col = 26, .width = 54, .height = 18, .base = 4 },
+        // and the scrollbar hanging from its right edge
+        .{ .grid = 5, .row = 14, .col = 79, .width = 1, .height = 16, .base = 4 },
+        // a plugin's scrollbar down the window's edge, which the hover covers
+        .{ .grid = 6, .row = 0, .col = 55, .width = 1, .height = 40, .base = 6 },
+        // a completion menu under a line near the bottom, running past it
+        .{ .grid = 7, .row = 37, .col = 10, .width = 20, .height = 8, .base = 7 },
+    };
+    // over the window, so where the pane sits on the screen doesn't move them
+    _ = view.fitFloats(&rects, .{ 2, 60 }, 44);
+    try testing.expectEqual(@as(i32, 2), rects[0].col);
+    try testing.expectEqual(@as(i32, 55), rects[1].col);
+    // still under the cursor
+    try testing.expectEqual(@as(i32, 13), rects[0].row);
+    try testing.expectEqual(@as(i32, 14), rects[1].row);
+    // not moved along with it
+    try testing.expectEqual(@as(i32, 55), rects[2].col);
+    try testing.expectEqual(@as(i32, 0), rects[2].row);
+    // not moved up over the line being typed
+    try testing.expectEqual(@as(i32, 37), rects[3].row);
+    try testing.expectEqual(@as(i32, 10), rects[3].col);
 }
 
 test "frameFloats draws a group on its own and the cursor in it" {
