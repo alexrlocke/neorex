@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const testing = std.testing;
-const Grids = @import("screen").Grids;
+const Grids = @import("nvim_ui").Grids;
 const Grid = @import("screen").Grid;
 const nvim = @import("nvim");
 
@@ -510,8 +510,8 @@ fn optionsHarness(buf: []u8, comptime extra: []const []const u8) !Harness {
 }
 
 /// A Neovim run with `extra` args, attached with `ui`, its Lua set up.
-fn uiHarness(buf: []u8, comptime extra: []const []const u8, ui: nvim.Nvim.UiOptions) !Harness {
-    var h: Harness = .{ .nvim_client = nvim.Nvim.spawn(testing.io, &[_][]const u8{ "nvim", "--clean", "--embed", "-n" } ++ extra, buf) catch |err| switch (err) {
+fn uiHarness(buf: []u8, comptime extra: []const []const u8, ui: nvim.Client.UiOptions) !Harness {
+    var h: Harness = .{ .nvim_client = nvim.Client.spawn(testing.io, &[_][]const u8{ "nvim", "--clean", "--embed", "-n" } ++ extra, buf) catch |err| switch (err) {
         error.FileNotFound => return testing_nvim.notInstalled(),
         else => return err,
     } };

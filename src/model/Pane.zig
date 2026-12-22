@@ -4,7 +4,7 @@
 
 const std = @import("std");
 const ids = @import("rex").ids;
-const FloatGroups = @import("screen").FloatGroups;
+const nvim_ui = @import("nvim_ui");
 
 const Pane = @This();
 
@@ -46,7 +46,7 @@ pub const startup_id = 0;
 pub const NeovimWindowHandle = i64;
 
 pub const Layer = struct {
-    group: FloatGroups.Group,
+    group: nvim_ui.FloatGroups.Group,
     /// Rex's id for it, once made.
     id: ?ids.Layer = null,
     /// The refit request its floats wait on: not drawn until Neovim answers,
@@ -90,7 +90,7 @@ pub fn fromNeovimWindow(id: u32, window_handle: NeovimWindowHandle) Pane {
 }
 
 /// A Rex floating pane for a group of floats.
-pub fn fromGroup(id: u32, group: FloatGroups.Group) Pane {
+pub fn fromGroup(id: u32, group: nvim_ui.FloatGroups.Group) Pane {
     return .{ .id = id, .layer = .{ .group = group } };
 }
 
@@ -102,6 +102,12 @@ pub fn startup(block: ?ids.Block) Pane {
 /// Whether the pane's helper has connected, so the pane has a terminal.
 pub fn connected(self: Pane) bool {
     return self.terminal_size != null;
+}
+
+/// The grid showing the pane's window, if it has one yet.
+pub fn grid(self: *const Pane, grids: *const nvim_ui.Grids) ?u32 {
+    const win = self.neovim_window_handle orelse return null;
+    return grids.gridOf(win);
 }
 
 /// The size of the Neovim window that fills the pane, as columns and rows.

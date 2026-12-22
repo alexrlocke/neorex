@@ -53,7 +53,7 @@ test "a split opens a Rex pane beside its window, and closing the window closes 
         try server.typeInto(second, ":close\r");
         const close = try server.waitForRequest("block.close");
         try expectContains(close.payload, &server.blocks.items[second].id);
-        try server.waitForExit(second);
+        try server.waitForHangup(second);
         // The daemon put the terminal back as it found it before it hung up.
         try testing.expect(server.blocks.items[second].wrote(modes.editor_off));
         try testing.expect(!server.blocks.items[first].exited);
@@ -89,7 +89,7 @@ test "the daemon ends cleanly and leaves no files behind" {
             .quit_neovim => try server.typeInto(first, ":qa!\r"),
             .close_pane_in_rex => try server.closeBlock(first),
         }
-        try server.waitForExit(first);
+        try server.waitForHangup(first);
         // The server's directory is the daemon's `TMPDIR`. When the daemon
         // ends cleanly, it removes its sockets and its log, and Neovim
         // removes its own socket.

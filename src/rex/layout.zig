@@ -1,10 +1,14 @@
 //! Reads where blocks sit in a window of a Rex session view. Knows nothing
-//! of which blocks are ours: the caller decides.
+//! of which blocks are ours: the caller decides. `Tree` keeps the tiled
+//! layout as Rex's tree of splits, for changes that depend on its shape.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const json = @import("json.zig");
+
+/// One window's tiled layout, as a tree of splits and blocks.
+pub const Tree = @import("layout/Tree.zig");
 
 /// Where a block or layer sits in its window, as fractions: x, y, w, h.
 pub const Rect = [4]f64;

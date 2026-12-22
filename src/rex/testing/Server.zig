@@ -139,6 +139,10 @@ env: std.process.Environ.Map,
 blocks: std.ArrayList(Block) = .empty,
 /// Every request received, in order.
 requests: std.ArrayList(Request) = .empty,
+/// How the program under test introduced itself in its last `hello`
+/// message, as JSON text such as `{"kind":"other","name":"my-app"}`. Null
+/// until a program connects. The server owns it.
+identity: ?[]u8 = null,
 /// The window's layout, as a tree of splits with blocks at its leaves.
 /// Nodes refer to each other by index into this list, and removed nodes
 /// stay in it unused.
@@ -282,6 +286,7 @@ pub fn deinit(s: *Server) void {
         s.gpa.free(r.payload);
     }
     s.requests.deinit(s.gpa);
+    if (s.identity) |identity| s.gpa.free(identity);
     s.nodes.deinit(s.gpa);
     if (s.conn) |*conn| conn.deinit(s.gpa, s.io);
     s.listener.deinit(s.io);
@@ -387,6 +392,20 @@ pub fn waitForExit(s: *Server, i: usize) !void {
     try s.waitUntil(i, struct {
         fn done(index: usize, server: *const Server) bool {
             return server.blocks.items[index].exited;
+        }
+    }.done);
+}
+
+/// Waits until block `i`'s program has exited and every process holding its
+/// terminal has closed it, so `output` holds all that was written. Use it,
+/// not `waitForExit`, before checking what was written last: a process that
+/// was handed the terminal, as a pane helper hands it to the daemon, can
+/// still write after the program exits.
+pub fn waitForHangup(s: *Server, i: usize) !void {
+    try s.waitUntil(i, struct {
+        fn done(index: usize, server: *const Server) bool {
+            const b = server.blocks.items[index];
+            return b.exited and b.drained;
         }
     }.done);
 }
@@ -629,12 +648,17 @@ fn onMessage(s: *Server, text: []const u8) !void {
     defer parsed.deinit();
     const root = parsed.value;
     const kind = json.getStr(root, "type") orelse return error.BadMessage;
-    if (std.mem.eql(u8, kind, "hello")) return s.send(.{
-        .type = "welcome",
-        .protocol = Client.protocol,
-        .api_revision = Client.api_revision,
-        .limits = .{ .max_message_bytes = 1 << 20 },
-    });
+    if (std.mem.eql(u8, kind, "hello")) {
+        const identity = try std.json.Stringify.valueAlloc(s.gpa, json.get(root, "client") orelse .null, .{});
+        if (s.identity) |old| s.gpa.free(old);
+        s.identity = identity;
+        return s.send(.{
+            .type = "welcome",
+            .protocol = Client.protocol,
+            .api_revision = Client.api_revision,
+            .limits = .{ .max_message_bytes = 1 << 20 },
+        });
+    }
     if (!std.mem.eql(u8, kind, "request")) return;
 
     const id = json.getStr(root, "id") orelse return error.BadMessage;
@@ -1036,7 +1060,7 @@ fn runClient(url: []const u8, anchor: []const u8, out: *ClientRun) void {
 fn runClientOrFail(url: []const u8, anchor: []const u8, out: *ClientRun) !void {
     const gpa = testing.allocator;
     var buf: [4096]u8 = undefined;
-    var c: Client = try .connect(gpa, testing.io, url, &buf);
+    var c: Client = try .connect(gpa, testing.io, url, .{ .name = "fake-server-test" }, &buf);
     defer c.deinit(gpa);
 
     _ = try answerTo(&c, try c.request(gpa, "session.attach", .{ .session_id = session_id }));
@@ -1091,6 +1115,9 @@ test "the real client attaches, splits a block to run a command, and reads the v
     };
     thread.join();
     if (run.err) |err| return err;
+
+    // The server heard the name the client gave, with the default kind.
+    try testing.expectEqualStrings("{\"kind\":\"other\",\"name\":\"fake-server-test\"}", server.identity.?);
 
     const second = server.blocks.items.len - 1;
     try testing.expectEqualStrings(&server.blocks.items[second].id, &run.split_block.?);

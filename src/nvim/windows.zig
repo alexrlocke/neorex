@@ -4,7 +4,7 @@
 //! it, is in the `lua_notes` module.
 
 const rpc = @import("rpc.zig");
-const Nvim = @import("Nvim.zig");
+const Client = @import("Client.zig");
 
 const msgpack = @import("msgpack");
 
@@ -12,7 +12,7 @@ const lua = @embedFile("windows.lua");
 
 /// Installs the Lua on our channel `chan` and makes the current window
 /// external at `cols` x `rows`. Its response is `[first window, anchor]`.
-pub fn setup(nvim: *Nvim, chan: i64, cols: u32, rows: u32) !u32 {
+pub fn setup(nvim: *Client, chan: i64, cols: u32, rows: u32) !u32 {
     const id = try nvim.execLua(lua, 3);
     try msgpack.writeInt(nvim.writer(), chan);
     try msgpack.writeInt(nvim.writer(), cols);
@@ -21,7 +21,7 @@ pub fn setup(nvim: *Nvim, chan: i64, cols: u32, rows: u32) !u32 {
 }
 
 /// Makes ordinary window `win` external at `cols` x `rows`; anchors stay.
-pub fn adopt(nvim: *Nvim, win: i64, cols: u32, rows: u32) !void {
+pub fn adopt(nvim: *Client, win: i64, cols: u32, rows: u32) !void {
     _ = try nvim.execLua("neorex.adopt(...)", 3);
     try msgpack.writeInt(nvim.writer(), win);
     try msgpack.writeInt(nvim.writer(), @max(cols, 1));
@@ -29,7 +29,7 @@ pub fn adopt(nvim: *Nvim, win: i64, cols: u32, rows: u32) !void {
 }
 
 /// Sizes external window `win` to fill `cols` x `rows`, its statusline included.
-pub fn size(nvim: *Nvim, win: i64, cols: u32, rows: u32) !void {
+pub fn size(nvim: *Client, win: i64, cols: u32, rows: u32) !void {
     _ = try nvim.execLua("neorex.size(...)", 3);
     try msgpack.writeInt(nvim.writer(), win);
     try msgpack.writeInt(nvim.writer(), @max(cols, 1));
@@ -38,7 +38,7 @@ pub fn size(nvim: *Nvim, win: i64, cols: u32, rows: u32) !void {
 
 /// Fits the floats hanging from editor floats `tops` to `w` x `h` at `row`,
 /// `col`. Returns the request's id: its answer comes after their redraw.
-pub fn placeGroup(nvim: *Nvim, tops: []const i64, row: i32, col: i32, w: u32, h: u32) !u32 {
+pub fn placeGroup(nvim: *Client, tops: []const i64, row: i32, col: i32, w: u32, h: u32) !u32 {
     const id = try nvim.execLua("neorex.place_group(...)", 5);
     const wr = nvim.writer();
     try msgpack.writeArrayHeader(wr, @intCast(tops.len));
@@ -51,19 +51,19 @@ pub fn placeGroup(nvim: *Nvim, tops: []const i64, row: i32, col: i32, w: u32, h:
 }
 
 /// Closes `win`, keeping unsaved changes in its buffer.
-pub fn close(nvim: *Nvim, win: i64) !void {
+pub fn close(nvim: *Client, win: i64) !void {
     _ = try nvim.execLua("neorex.close(...)", 1);
     try msgpack.writeInt(nvim.writer(), win);
 }
 
 /// Returns the request's id.
-pub fn setCurrent(nvim: *Nvim, win: i64) !u32 {
+pub fn setCurrent(nvim: *Client, win: i64) !u32 {
     const id = try nvim.request("nvim_set_current_win", 1);
     try msgpack.writeInt(nvim.writer(), win);
     return id;
 }
 
 /// Asks for our channel id: the response to the returned id starts with it.
-pub fn askChannel(nvim: *Nvim) !u32 {
+pub fn askChannel(nvim: *Client) !u32 {
     return nvim.request("nvim_get_api_info", 0);
 }

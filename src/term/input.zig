@@ -42,7 +42,7 @@ const std = @import("std");
 
 /// Turns the kitty keyboard protocol on, with flags 1 (disambiguate: use CSI u
 /// for keys the legacy encoding garbles) and 4 (report the shifted key, so
-/// Alt+Shift+1 can be `<M-!>`). The terminal keeps a stack of flags, one per
+/// Alt+Shift+1 can be `alt+!`). The terminal keeps a stack of flags, one per
 /// screen (main and alternate), so push after switching screens.
 pub const kitty_push = "\x1b[>5u";
 /// Turns it back off: pops what `kitty_push` pushed.
@@ -59,9 +59,12 @@ pub const theme_query = "\x1b[?996n";
 /// `status_report` event.
 ///
 /// Every terminal answers this query, and terminals answer queries in the
-/// order they get them. So once the status report arrives, the answers to
-/// all earlier queries have arrived too. Neovim never sends this query
-/// itself, so its answer can't be mistaken for an answer meant for Neovim.
+/// order they receive them. So when the status report arrives, the answers
+/// to all earlier queries have arrived too.
+///
+/// If input is passed on to another program, that program must not send
+/// this query itself, or the two answers can't be told apart. Neovim never
+/// sends it.
 pub const status_query = "\x1b[5n";
 
 /// Modifier keys held with a key or mouse event.
@@ -131,6 +134,30 @@ pub const Key = union(enum) {
 pub const KeyEvent = struct {
     key: Key,
     mods: Mods = .{},
+
+    /// Writes the key in a readable form, for printing with `{f}`. Any
+    /// modifiers come first, then the key, all joined by `+`: `a`,
+    /// `ctrl+shift+a`, `alt+space`, `f5` or `page_up`. Control characters
+    /// are written as their code, such as `U+0000`.
+    ///
+    /// This form is meant for logs and debugging output. To send keys to a
+    /// program that has its own key notation, such as Neovim, write them in
+    /// that notation instead.
+    pub fn format(self: KeyEvent, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        inline for (.{ "ctrl", "alt", "shift", "super" }) |field| {
+            if (@field(self.mods, field)) try w.writeAll(field ++ "+");
+        }
+        switch (self.key) {
+            .named => |n| try w.writeAll(@tagName(n)),
+            .codepoint => |cp| switch (cp) {
+                // a bare space is invisible at the end of a line
+                ' ' => try w.writeAll("space"),
+                // control characters print as nothing, or move the cursor
+                0...0x1f, 0x7f => try w.print("U+{X:0>4}", .{cp}),
+                else => try w.printUnicodeCodepoint(cp),
+            },
+        }
+    }
 };
 
 pub const Mouse = struct {
@@ -169,10 +196,7 @@ pub const Event = union(enum) {
     /// For printing with `{f}`, e.g. in `debug-keys`.
     pub fn format(self: Event, w: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (self) {
-            .key => |k| {
-                try w.writeAll("key ");
-                try writeNvim(k, w);
-            },
+            .key => |k| try w.print("key {f}", .{k}),
             .paste_start => try w.writeAll("paste start"),
             .paste => |text| try w.print("paste \"{f}\"", .{std.ascii.hexEscape(text, .lower)}),
             .paste_end => try w.writeAll("paste end"),
@@ -203,69 +227,6 @@ test "focus reports alone" {
     try std.testing.expect(onlyFocusReports("\x1b[I\x1b[O"));
     try std.testing.expect(!onlyFocusReports("\x1b[Ia"));
     try std.testing.expect(!onlyFocusReports("\x1b[A"));
-}
-
-/// Writes a key in Neovim's key notation, the form `nvim_input` takes:
-/// `a`, `<lt>`, `<CR>`, `<C-Right>`, `<M-x>`, `<C-Space>`.
-pub fn writeNvim(event: KeyEvent, w: *std.Io.Writer) std.Io.Writer.Error!void {
-    // Keys that need a name inside <...>.
-    const name: ?[]const u8 = switch (event.key) {
-        .named => |n| nvimName(n),
-        .codepoint => |cp| switch (cp) {
-            '<' => "lt", // a bare < would start a key name
-            ' ' => if (event.mods.isEmpty()) null else "Space",
-            else => null,
-        },
-    };
-    const bracket = name != null or !event.mods.isEmpty();
-    if (bracket) try w.writeByte('<');
-    if (event.mods.ctrl) try w.writeAll("C-");
-    if (event.mods.alt) try w.writeAll("M-");
-    if (event.mods.shift) try w.writeAll("S-");
-    if (event.mods.super) try w.writeAll("D-");
-    if (name) |n| {
-        try w.writeAll(n);
-    } else {
-        var buf: [4]u8 = undefined;
-        const len = std.unicode.utf8Encode(event.key.codepoint, &buf) catch blk: {
-            // Not encodable (a lone surrogate): send U+FFFD instead.
-            buf[0..3].* = "\u{fffd}".*;
-            break :blk 3;
-        };
-        try w.writeAll(buf[0..len]);
-    }
-    if (bracket) try w.writeByte('>');
-}
-
-fn nvimName(n: Named) []const u8 {
-    return switch (n) {
-        .enter => "CR",
-        .tab => "Tab",
-        .backspace => "BS",
-        .escape => "Esc",
-        .up => "Up",
-        .down => "Down",
-        .left => "Left",
-        .right => "Right",
-        .home => "Home",
-        .end => "End",
-        .insert => "Insert",
-        .delete => "Del",
-        .page_up => "PageUp",
-        .page_down => "PageDown",
-        .f1 => "F1",
-        .f2 => "F2",
-        .f3 => "F3",
-        .f4 => "F4",
-        .f5 => "F5",
-        .f6 => "F6",
-        .f7 => "F7",
-        .f8 => "F8",
-        .f9 => "F9",
-        .f10 => "F10",
-        .f11 => "F11",
-        .f12 => "F12",
-    };
 }
 
 fn writeMods(m: Mods, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -626,10 +587,10 @@ pub const Parser = struct {
         if (code >= 0xe000 and code <= 0xf8ff) return .{ .unknown = self.sequence[0..self.sequence_len] };
         if (code > 0x10ffff) return .{ .unknown = self.sequence[0..self.sequence_len] };
 
-        // Shift+key without Ctrl or Super is just the shifted character:
-        // Alt+Shift+1 is `<M-!>`, as Neovim expects. With Ctrl, keep the
-        // base key and Shift, so Ctrl+Shift+A stays `<C-S-a>` and doesn't
-        // collapse into Ctrl+A.
+        // Without Ctrl or Super, Shift+key is just the shifted character, so
+        // Alt+Shift+1 becomes `alt+!`. Programs such as Neovim expect this.
+        // With Ctrl, keep the base key and Shift, so Ctrl+Shift+A stays
+        // `ctrl+shift+a` instead of collapsing into Ctrl+A.
         var cp: u21 = @intCast(code);
         if (mods.shift and !mods.ctrl and !mods.super and shifted != 0 and shifted <= 0x10ffff) {
             cp = @intCast(shifted);
@@ -901,25 +862,16 @@ test "paste, focus and mouse" {
     try expectEvents(&.{"\x1b[<48;3;2M"}, &.{.{ .mouse = .{ .button = .left, .action = .drag, .mods = .{ .ctrl = true }, .row = 1, .col = 2 } }});
 }
 
-test "neovim notation" {
+test "key event format" {
     const cases = [_]struct { KeyEvent, []const u8 }{
         .{ .{ .key = .{ .codepoint = 'a' } }, "a" },
-        .{ .{ .key = .{ .codepoint = '<' } }, "<lt>" },
-        .{ .{ .key = .{ .codepoint = ' ' } }, " " },
-        .{ .{ .key = .{ .codepoint = ' ' }, .mods = .{ .ctrl = true } }, "<C-Space>" },
-        .{ .{ .key = .{ .codepoint = 'x' }, .mods = .{ .alt = true } }, "<M-x>" },
-        .{ .{ .key = .{ .codepoint = 'é' } }, "é" },
-        .{ .{ .key = .{ .named = .enter } }, "<CR>" },
-        .{ .{ .key = .{ .named = .right }, .mods = .{ .ctrl = true } }, "<C-Right>" },
-        .{ .{ .key = .{ .named = .f5 }, .mods = .{ .shift = true } }, "<S-F5>" },
-        .{ .{ .key = .{ .codepoint = 'i' }, .mods = .{ .ctrl = true } }, "<C-i>" },
-        .{ .{ .key = .{ .codepoint = 'a' }, .mods = .{ .ctrl = true, .shift = true } }, "<C-S-a>" },
-        .{ .{ .key = .{ .codepoint = '!' }, .mods = .{ .alt = true } }, "<M-!>" },
+        .{ .{ .key = .{ .codepoint = ' ' } }, "space" },
+        .{ .{ .key = .{ .codepoint = 0 } }, "U+0000" },
+        .{ .{ .key = .{ .named = .page_up } }, "page_up" },
+        .{ .{ .key = .{ .codepoint = 'q' }, .mods = .{ .ctrl = true, .alt = true, .shift = true, .super = true } }, "ctrl+alt+shift+super+q" },
     };
     for (cases) |c| {
         var buf: [32]u8 = undefined;
-        var w: std.Io.Writer = .fixed(&buf);
-        try writeNvim(c[0], &w);
-        try testing.expectEqualStrings(c[1], w.buffered());
+        try testing.expectEqualStrings(c[1], try std.fmt.bufPrint(&buf, "{f}", .{c[0]}));
     }
 }

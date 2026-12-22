@@ -6,15 +6,20 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const msgpack = @import("msgpack");
-const Grid = @import("Grid.zig");
-const Style = @import("Style.zig");
+const screen = @import("screen");
+const Cursor = @import("Cursor.zig");
+const decode = @import("decode.zig");
 
 const Grids = @This();
 
-grids: std.AutoArrayHashMapUnmanaged(u32, Grid) = .empty,
+grids: std.AutoArrayHashMapUnmanaged(u32, screen.Grid) = .empty,
 /// Windows by grid id.
 wins: std.AutoArrayHashMapUnmanaged(u32, Win) = .empty,
-style: Style = .{},
+/// The highlights every grid is drawn with.
+palette: screen.Palette = .{},
+/// Neovim's cursor state: how the cursor looks in each mode, and whether
+/// Neovim is busy.
+cursor: Cursor = .{},
 /// The grid the cursor is on.
 cursor_grid: u32 = 1,
 /// The message grid, drawn over grid 1 from `msg_row` down.
@@ -55,8 +60,9 @@ pub const Float = struct {
     focusable: bool = true,
     /// Neovim's drawing order among equal zindexes.
     compindex: u32 = 0,
-    /// Where Neovim put it on grid 1, kept inside the screen.
-    screen: ?[2]i32 = null,
+    /// Where Neovim put it on grid 1, kept inside it: `screen_row` and
+    /// `screen_col` of `win_float_pos`.
+    editor_pos: ?[2]i32 = null,
 
     pub const Anchor = enum { nw, ne, sw, se };
 };
@@ -68,8 +74,8 @@ pub const Placed = struct {
     col: i32,
     zindex: u32,
     compindex: u32,
-    /// On the screen (grid 1 or the message grid), not over a window.
-    on_screen: bool = false,
+    /// An editor float: on grid 1 or the message grid, not over a window.
+    on_editor: bool = false,
     /// On the message grid, which shows at the bottom.
     on_msg: bool = false,
     /// The editor-relative float it hangs from, itself included; 0 if none.
@@ -86,7 +92,8 @@ pub fn deinit(self: *Grids, gpa: Allocator) void {
     for (self.grids.values()) |*g| g.deinit(gpa);
     self.grids.deinit(gpa);
     self.wins.deinit(gpa);
-    self.style.deinit(gpa);
+    self.palette.deinit(gpa);
+    self.cursor.deinit(gpa);
     self.terminal_out.deinit(gpa);
     self.* = undefined;
 }
@@ -97,7 +104,7 @@ pub fn terminalOutput(self: *const Grids) []const u8 {
 }
 
 /// Grid `id`, if it exists. Valid until the next `applyRedraw`.
-pub fn get(self: *const Grids, id: u32) ?*Grid {
+pub fn get(self: *const Grids, id: u32) ?*screen.Grid {
     return self.grids.getPtr(id);
 }
 
@@ -112,18 +119,27 @@ pub fn winOn(self: *const Grids, grid: u32) ?Win {
     return self.wins.get(grid);
 }
 
-/// The floats over grid `base`, and over the screen too if `screen`
+/// The editor float that float `win` hangs from, as a grid id. That is the
+/// float itself when it's an editor float. Null if `win` has no grid, or
+/// hangs from no editor float.
+pub fn topOf(self: *const Grids, win: i64) ?u32 {
+    const grid = self.gridOf(win) orelse return null;
+    const top = (self.place(grid) orelse return null).top;
+    return if (top == 0) null else top;
+}
+
+/// The floats over grid `base`, and the editor floats too if `include_editor`
 /// (floats on grid 1 and the message grid), lowest first. Floats hanging
 /// from an editor float in `skip` are left out.
-pub fn floatsOver(self: *const Grids, base: u32, screen: bool, skip: []const u32, out: *[max_floats]Placed) []Placed {
+pub fn floatsOver(self: *const Grids, base: u32, include_editor: bool, skip: []const u32, out: *[max_floats]Placed) []Placed {
     var n: usize = 0;
     for (self.wins.keys(), self.wins.values()) |id, w| {
         if (w.kind != .float or n == out.len) continue;
         const p = self.place(id) orelse continue;
         if (p.top != 0 and std.mem.indexOfScalar(u32, skip, p.top) != null) continue;
-        const on_screen = p.root == 1 or p.root == self.msg_grid;
-        if (p.root != base and !(screen and on_screen)) continue;
-        out[n] = .{ .grid = id, .row = p.row, .col = p.col, .zindex = w.float.zindex, .compindex = w.float.compindex, .on_screen = on_screen, .on_msg = p.root == self.msg_grid, .top = p.top };
+        const on_editor = p.root == 1 or p.root == self.msg_grid;
+        if (p.root != base and !(include_editor and on_editor)) continue;
+        out[n] = .{ .grid = id, .row = p.row, .col = p.col, .zindex = w.float.zindex, .compindex = w.float.compindex, .on_editor = on_editor, .on_msg = p.root == self.msg_grid, .top = p.top };
         n += 1;
     }
     const placed = out[0..n];
@@ -153,7 +169,7 @@ pub fn place(self: *const Grids, id: u32) ?Place {
         const g = self.get(grid) orelse return null;
         if (float.anchor_grid == 1) {
             top = grid;
-            if (float.screen) |pos| return .{ .root = 1, .row = row + pos[0], .col = col + pos[1], .top = top };
+            if (float.editor_pos) |pos| return .{ .root = 1, .row = row + pos[0], .col = col + pos[1], .top = top };
         }
         row += @as(i32, @intFromFloat(@floor(float.row))) - if (float.anchor == .sw or float.anchor == .se) @as(i32, @intCast(g.height)) else 0;
         col += @as(i32, @intFromFloat(@floor(float.col))) - if (float.anchor == .ne or float.anchor == .se) @as(i32, @intCast(g.width)) else 0;
@@ -173,9 +189,9 @@ pub fn place(self: *const Grids, id: u32) ?Place {
 /// line, or more while a long message scrolls up.
 pub fn msgRows(self: *const Grids) u32 {
     const id = self.msg_grid orelse return 0;
-    const screen = self.get(1) orelse return 0;
+    const grid1 = self.get(1) orelse return 0;
     const msg = self.get(id) orelse return 0;
-    return @min(screen.height -| self.msg_row, msg.height);
+    return @min(grid1.height -| self.msg_row, msg.height);
 }
 
 /// Applies a `redraw` notification's params. True if it ended a frame
@@ -251,7 +267,7 @@ fn apply(self: *Grids, gpa: Allocator, event: Event, d: *msgpack.Decoder, len: u
             const g = self.get(try expectInt(d, u32));
             const r = try expectInt(d, u32);
             const col = try expectInt(d, u32);
-            if (g) |grid| try grid.line(d, r, col) else try msgpack.skip(d);
+            if (g) |grid| try decode.gridLine(grid, d, r, col) else try msgpack.skip(d);
             return 4;
         },
         .grid_scroll => {
@@ -314,7 +330,7 @@ fn apply(self: *Grids, gpa: Allocator, event: Event, d: *msgpack.Decoder, len: u
                 return 8;
             }
             f.compindex = try expectInt(d, u32);
-            f.screen = .{ try expectInt(d, i32), try expectInt(d, i32) };
+            f.editor_pos = .{ try expectInt(d, i32), try expectInt(d, i32) };
             try self.wins.put(gpa, id, .{ .win = win, .kind = kind, .float = f });
             return 11;
         },
@@ -334,9 +350,13 @@ fn apply(self: *Grids, gpa: Allocator, event: Event, d: *msgpack.Decoder, len: u
             self.msg_row = try expectInt(d, u32);
             return 2;
         },
-        .hl_attr_define, .default_colors_set, .mode_info_set, .mode_change, .busy_start, .busy_stop => {
-            const e = std.meta.stringToEnum(Style.Event, @tagName(event)).?;
-            return self.style.apply(gpa, e, d, len);
+        .hl_attr_define, .default_colors_set => {
+            const e = std.meta.stringToEnum(decode.PaletteEvent, @tagName(event)).?;
+            return decode.paletteEvent(&self.palette, gpa, e, d, len);
+        },
+        .mode_info_set, .mode_change, .busy_start, .busy_stop => {
+            const e = std.meta.stringToEnum(decode.CursorEvent, @tagName(event)).?;
+            return decode.cursorEvent(&self.cursor, gpa, e, d, len);
         },
         .ui_send => {
             if (len < 1) return error.BadMessage;
@@ -369,7 +389,7 @@ fn expectInt(d: *msgpack.Decoder, comptime T: type) !T {
 
 const testing = std.testing;
 const Writer = std.Io.Writer;
-const rowText = Grid.rowText;
+const rowText = screen.Grid.rowText;
 
 /// Builds redraw params from events written by `f`, then applies them.
 fn applyTest(gs: *Grids, comptime f: fn (*Writer) anyerror!void) !bool {
@@ -459,7 +479,7 @@ test "events go to their grids; windows are tracked" {
             try lineEvent(w, 2, 0, 0, "y");
         }
     }.f);
-    try testing.expectEqual(@as(?*Grid, null), gs.get(2));
+    try testing.expectEqual(@as(?*screen.Grid, null), gs.get(2));
     try testing.expectEqual(@as(?u32, null), gs.gridOf(1000));
     try testing.expectEqual(Win.Kind.hidden, gs.winOn(3).?.kind);
 }
@@ -470,30 +490,8 @@ test "resize, line, cursor and flush" {
     const flushed = try applyTest(&gs, struct {
         fn f(w: *Writer) !void {
             try msgpack.writeArrayHeader(w, 4);
-            // ["grid_resize", [1, 6, 2]]
             try ev(w, "grid_resize", &.{ 1, 6, 2 });
-            // ["grid_line", [1, 0, 0, [["h", 3], ["e"], ["l", 3, 2], ["o", 4]], false]]
-            try msgpack.writeArrayHeader(w, 2);
-            try msgpack.writeStr(w, "grid_line");
-            try msgpack.writeArrayHeader(w, 5);
-            try msgpack.writeInt(w, 1);
-            try msgpack.writeInt(w, 0);
-            try msgpack.writeInt(w, 0);
-            try msgpack.writeArrayHeader(w, 4);
-            try msgpack.writeArrayHeader(w, 2);
-            try msgpack.writeStr(w, "h");
-            try msgpack.writeInt(w, 3);
-            try msgpack.writeArrayHeader(w, 1);
-            try msgpack.writeStr(w, "e");
-            try msgpack.writeArrayHeader(w, 3);
-            try msgpack.writeStr(w, "l");
-            try msgpack.writeInt(w, 3);
-            try msgpack.writeInt(w, 2);
-            try msgpack.writeArrayHeader(w, 2);
-            try msgpack.writeStr(w, "o");
-            try msgpack.writeInt(w, 4);
-            try msgpack.writeBool(w, false);
-            // ["grid_cursor_goto", [1, 1, 2]]
+            try lineEvent(w, 1, 0, 1, "h");
             try ev(w, "grid_cursor_goto", &.{ 1, 1, 2 });
             try ev(w, "flush", &.{});
         }
@@ -501,165 +499,25 @@ test "resize, line, cursor and flush" {
     try testing.expect(flushed);
     const g = gs.get(1).?;
     var buf: [64]u8 = undefined;
-    try testing.expectEqualStrings("hello ", rowText(g, 0, &buf));
+    try testing.expectEqualStrings(" h    ", rowText(g, 0, &buf));
     try testing.expectEqualStrings("      ", rowText(g, 1, &buf));
-    // "e" carries "h"'s hl; the untouched last cell keeps 0
-    const hls = [_]u32{ 3, 3, 3, 3, 4, 0 };
-    for (g.row(0), hls) |c, hl| try testing.expectEqual(hl, c.hl);
     try testing.expectEqual(@as(u32, 1), g.cursor_row);
     try testing.expectEqual(@as(u32, 2), g.cursor_col);
     try testing.expect(g.dirty.isSet(0) and g.dirty.isSet(1));
 }
 
-test "wide chars and long clusters" {
+test "palette and cursor events go to the shared palette and cursor" {
     var gs: Grids = .{};
     defer gs.deinit(testing.allocator);
     _ = try applyTest(&gs, struct {
         fn f(w: *Writer) !void {
             try msgpack.writeArrayHeader(w, 2);
-            try ev(w, "grid_resize", &.{ 1, 4, 1 });
-            try msgpack.writeArrayHeader(w, 2);
-            try msgpack.writeStr(w, "grid_line");
-            try msgpack.writeArrayHeader(w, 5);
-            try msgpack.writeInt(w, 1);
-            try msgpack.writeInt(w, 0);
-            try msgpack.writeInt(w, 0);
-            try msgpack.writeArrayHeader(w, 3);
-            try msgpack.writeArrayHeader(w, 2);
-            try msgpack.writeStr(w, "界");
-            try msgpack.writeInt(w, 0);
-            try msgpack.writeArrayHeader(w, 1);
-            try msgpack.writeStr(w, "");
-            try msgpack.writeArrayHeader(w, 1);
-            const long: [Grid.Cell.max_text + 2]u8 = @splat('x');
-            try msgpack.writeStr(w, &long);
-            try msgpack.writeBool(w, false);
-        }
-    }.f);
-    const g = gs.get(1).?;
-    try testing.expectEqualStrings("界", g.row(0)[0].str());
-    try testing.expectEqualStrings("", g.row(0)[1].str());
-    try testing.expectEqualStrings("\u{fffd}", g.row(0)[2].str());
-}
-
-test "hl_attr_define and default colors" {
-    var gs: Grids = .{};
-    defer gs.deinit(testing.allocator);
-    _ = try applyTest(&gs, struct {
-        fn f(w: *Writer) !void {
-            try msgpack.writeArrayHeader(w, 2);
-            // ["default_colors_set", [0xffffff, 0x000000, -1, 0, 0]]
             try ev(w, "default_colors_set", &.{ 0xffffff, 0, -1, 0, 0 });
-            // ["hl_attr_define", [5, {fg, bold, undercurl, url}, {}, []]]
-            try msgpack.writeArrayHeader(w, 2);
-            try msgpack.writeStr(w, "hl_attr_define");
-            try msgpack.writeArrayHeader(w, 4);
-            try msgpack.writeInt(w, 5);
-            try msgpack.writeMapHeader(w, 4);
-            try msgpack.writeStr(w, "foreground");
-            try msgpack.writeInt(w, 0x112233);
-            try msgpack.writeStr(w, "bold");
-            try msgpack.writeBool(w, true);
-            try msgpack.writeStr(w, "undercurl");
-            try msgpack.writeBool(w, true);
-            try msgpack.writeStr(w, "url");
-            try msgpack.writeStr(w, "https://neovim.io");
-            try msgpack.writeMapHeader(w, 0);
-            try msgpack.writeArrayHeader(w, 0);
-        }
-    }.f);
-    const s = &gs.style;
-    try testing.expectEqual(@as(?u24, 0xffffff), s.default_fg);
-    try testing.expectEqual(@as(?u24, null), s.default_sp);
-    const a = s.attrs.items[5];
-    try testing.expectEqual(@as(?u24, 0x112233), a.fg);
-    try testing.expectEqual(@as(?u24, null), a.bg);
-    try testing.expect(a.bold and !a.italic);
-    try testing.expectEqual(Style.Attr.Underline.curl, a.underline);
-    try testing.expectEqualStrings("https://neovim.io", s.url(a).?);
-    try testing.expectEqual(@as(?[]const u8, null), s.url(s.attrs.items[0]));
-    try testing.expectEqual(@as(usize, 6), s.attrs.items.len);
-}
-
-test "hl_attr_define keeps palette indices only without RGB colors" {
-    var gs: Grids = .{};
-    defer gs.deinit(testing.allocator);
-    _ = try applyTest(&gs, struct {
-        fn define(w: *Writer, id: i64, bg: ?i64) !void {
-            // ["hl_attr_define", [id, {background?}, {foreground: 4, background: 9}, []]]
-            try msgpack.writeArrayHeader(w, 2);
-            try msgpack.writeStr(w, "hl_attr_define");
-            try msgpack.writeArrayHeader(w, 4);
-            try msgpack.writeInt(w, id);
-            try msgpack.writeMapHeader(w, if (bg != null) 1 else 0);
-            if (bg) |c| {
-                try msgpack.writeStr(w, "background");
-                try msgpack.writeInt(w, c);
-            }
-            try msgpack.writeMapHeader(w, 2);
-            try msgpack.writeStr(w, "foreground");
-            try msgpack.writeInt(w, 4);
-            try msgpack.writeStr(w, "background");
-            try msgpack.writeInt(w, 9);
-            try msgpack.writeArrayHeader(w, 0);
-        }
-        fn f(w: *Writer) !void {
-            try msgpack.writeArrayHeader(w, 2);
-            try define(w, 1, null);
-            try define(w, 2, 0x112233);
-        }
-    }.f);
-    const only = gs.style.attrs.items[1];
-    try testing.expectEqual(@as(?u8, 4), only.fg_idx);
-    try testing.expectEqual(@as(?u8, 9), only.bg_idx);
-    // like the default Visual: an RGB background, and ctermfg only for
-    // 256-color terminals
-    const mixed = gs.style.attrs.items[2];
-    try testing.expectEqual(@as(?u8, null), mixed.fg_idx);
-    try testing.expectEqual(@as(?u8, null), mixed.bg_idx);
-    try testing.expectEqual(@as(?u24, 0x112233), mixed.bg);
-}
-
-test "cursor modes and busy" {
-    var gs: Grids = .{};
-    defer gs.deinit(testing.allocator);
-    _ = try applyTest(&gs, struct {
-        fn f(w: *Writer) !void {
-            try msgpack.writeArrayHeader(w, 3);
-            // ["mode_info_set", [true, [{cursor_shape: "block"}, {cursor_shape: "vertical", blinkon: 500, blinkoff: 500, name: "insert"}]]]
-            try msgpack.writeArrayHeader(w, 2);
-            try msgpack.writeStr(w, "mode_info_set");
-            try msgpack.writeArrayHeader(w, 2);
-            try msgpack.writeBool(w, true);
-            try msgpack.writeArrayHeader(w, 2);
-            try msgpack.writeMapHeader(w, 1);
-            try msgpack.writeStr(w, "cursor_shape");
-            try msgpack.writeStr(w, "block");
-            try msgpack.writeMapHeader(w, 4);
-            try msgpack.writeStr(w, "cursor_shape");
-            try msgpack.writeStr(w, "vertical");
-            try msgpack.writeStr(w, "blinkon");
-            try msgpack.writeInt(w, 500);
-            try msgpack.writeStr(w, "blinkoff");
-            try msgpack.writeInt(w, 500);
-            try msgpack.writeStr(w, "name");
-            try msgpack.writeStr(w, "insert");
-            // ["mode_change", ["insert", 1]]
-            try msgpack.writeArrayHeader(w, 2);
-            try msgpack.writeStr(w, "mode_change");
-            try msgpack.writeArrayHeader(w, 2);
-            try msgpack.writeStr(w, "insert");
-            try msgpack.writeInt(w, 1);
             try ev(w, "busy_start", &.{});
         }
     }.f);
-    const s = &gs.style;
-    try testing.expectEqual(@as(?Style.CursorMode, .{ .shape = .vertical, .blink = true }), s.cursorMode());
-    try testing.expect(s.busy);
-    s.mode_idx = 0;
-    try testing.expectEqual(@as(?Style.CursorMode, .{}), s.cursorMode());
-    s.cursor_style_enabled = false;
-    try testing.expectEqual(@as(?Style.CursorMode, null), s.cursorMode());
+    try testing.expectEqual(@as(?u24, 0xffffff), gs.palette.default_fg);
+    try testing.expect(gs.cursor.busy);
 }
 
 test "unknown events are skipped" {
@@ -710,10 +568,10 @@ test "ui_send collects bytes for the terminal" {
 }
 
 /// `["win_float_pos", [grid, win, anchor, anchor_grid, row, col, true, zindex, compindex, screen_row, screen_col]]`
-fn floatEvent(w: *Writer, grid: i64, anchor: []const u8, anchor_grid: i64, row: f64, col: f64, zindex: i64, screen: ?[2]i64) !void {
+fn floatEvent(w: *Writer, grid: i64, anchor: []const u8, anchor_grid: i64, row: f64, col: f64, zindex: i64, editor_pos: ?[2]i64) !void {
     try msgpack.writeArrayHeader(w, 2);
     try msgpack.writeStr(w, "win_float_pos");
-    try msgpack.writeArrayHeader(w, if (screen != null) 11 else 8);
+    try msgpack.writeArrayHeader(w, if (editor_pos != null) 11 else 8);
     try msgpack.writeInt(w, grid);
     try w.writeAll(&.{ 0xc7, 0x03, 0x01, 0xcd, 0x03, 0xf0 });
     try msgpack.writeStr(w, anchor);
@@ -722,7 +580,7 @@ fn floatEvent(w: *Writer, grid: i64, anchor: []const u8, anchor_grid: i64, row: 
     try msgpack.writeFloat(w, col);
     try msgpack.writeBool(w, true);
     try msgpack.writeInt(w, zindex);
-    if (screen) |s| {
+    if (editor_pos) |s| {
         try msgpack.writeInt(w, 0);
         try msgpack.writeInt(w, s[0]);
         try msgpack.writeInt(w, s[1]);
@@ -744,7 +602,7 @@ test "floats are placed over the grid under them" {
             try floatEvent(w, 3, "SE", 2, 6.5, 10, 50, null);
             // over the float, so over grid 2 too; drawn above it
             try floatEvent(w, 4, "NW", 3, 1, 1, 40, .{ 0, 0 });
-            // on the screen: where Neovim put it
+            // an editor float: where Neovim put it
             try floatEvent(w, 5, "NW", 1, 30, 30, 50, .{ 7, 2 });
             try ev(w, "flush", &.{});
         }
@@ -756,7 +614,7 @@ test "floats are placed over the grid under them" {
     try testing.expectEqual(Placed{ .grid = 3, .row = 4, .col = 6, .zindex = 50, .compindex = 0 }, over[1]);
     const all = gs.floatsOver(2, true, &.{}, &buf);
     try testing.expectEqual(3, all.len);
-    try testing.expectEqual(Placed{ .grid = 5, .row = 7, .col = 2, .zindex = 50, .compindex = 0, .on_screen = true, .top = 5 }, all[2]);
+    try testing.expectEqual(Placed{ .grid = 5, .row = 7, .col = 2, .zindex = 50, .compindex = 0, .on_editor = true, .top = 5 }, all[2]);
     // left out with the editor float it hangs from
     try testing.expectEqual(2, gs.floatsOver(2, true, &.{5}, &buf).len);
 }
@@ -770,7 +628,7 @@ test "floats over an editor float hang from it" {
             try ev(w, "grid_resize", &.{ 3, 20, 8 });
             try ev(w, "grid_resize", &.{ 4, 10, 1 });
             try ev(w, "grid_resize", &.{ 5, 4, 2 });
-            // a box on the screen, an input inside it, the pair on a third
+            // a box on grid 1, an input inside it, the pair on a third
             try floatEvent(w, 3, "NW", 1, 2, 5, 50, .{ 2, 5 });
             try floatEvent(w, 4, "NW", 3, 1, 1, 51, null);
             try floatEvent(w, 5, "NW", 4, 0, 2, 52, null);

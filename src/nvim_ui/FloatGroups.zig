@@ -169,12 +169,26 @@ pub fn members(grids: *const Grids, g: *const Group, out: *[Grids.max_floats]Gri
         if (w.kind != .float or n == out.len) continue;
         const p = grids.place(id) orelse continue;
         if (p.top == 0 or !g.hasTop(p.top)) continue;
-        out[n] = .{ .grid = id, .row = p.row, .col = p.col, .zindex = w.float.zindex, .compindex = w.float.compindex, .on_screen = true, .top = p.top };
+        out[n] = .{ .grid = id, .row = p.row, .col = p.col, .zindex = w.float.zindex, .compindex = w.float.compindex, .on_editor = true, .top = p.top };
         n += 1;
     }
     const placed = out[0..n];
     Grids.sortPlaced(placed);
     return placed;
+}
+
+/// The float in group `g` that takes focus, such as a picker's input. When
+/// more than one can, the highest wins, as the input stacks above its box.
+/// Null if none can.
+pub fn focusableWin(grids: *const Grids, g: *const Group) ?i64 {
+    var best: ?Grids.Win = null;
+    for (grids.wins.keys(), grids.wins.values()) |id, w| {
+        if (w.kind != .float or !w.float.focusable) continue;
+        const top = (grids.place(id) orelse continue).top;
+        if (top == 0 or !g.hasTop(top)) continue;
+        if (best == null or w.float.zindex > best.?.float.zindex) best = w;
+    }
+    return if (best) |w| w.win else null;
 }
 
 const testing = std.testing;
@@ -189,17 +203,17 @@ test "a picker's floats are one group; focusable ones never entered aren't" {
     var gs: Grids = .{};
     defer gs.deinit(testing.allocator);
     // a picker as snacks makes it: an unfocusable box, input and list on it
-    try addFloat(&gs, 3, 1002, 60, 20, .{ .focusable = false, .screen = .{ 4, 10 } });
+    try addFloat(&gs, 3, 1002, 60, 20, .{ .focusable = false, .editor_pos = .{ 4, 10 } });
     try addFloat(&gs, 4, 1004, 58, 1, .{ .anchor_grid = 3, .row = 1, .col = 1 });
     try addFloat(&gs, 5, 1005, 58, 16, .{ .anchor_grid = 3, .row = 3, .col = 1 });
     // a notification: unfocusable
-    try addFloat(&gs, 6, 1006, 30, 6, .{ .focusable = false, .screen = .{ 0, 100 } });
+    try addFloat(&gs, 6, 1006, 30, 6, .{ .focusable = false, .editor_pos = .{ 0, 100 } });
     // a small focusable input: its own group
-    try addFloat(&gs, 7, 1007, 30, 1, .{ .screen = .{ 40, 0 } });
+    try addFloat(&gs, 7, 1007, 30, 1, .{ .editor_pos = .{ 40, 0 } });
     // the popup menu
-    try addFloat(&gs, 8, -1, 30, 10, .{ .screen = .{ 40, 40 } });
+    try addFloat(&gs, 8, -1, 30, 10, .{ .editor_pos = .{ 40, 40 } });
     // a focusable float nobody went into
-    try addFloat(&gs, 9, 1009, 20, 4, .{ .screen = .{ 30, 100 } });
+    try addFloat(&gs, 9, 1009, 20, 4, .{ .editor_pos = .{ 30, 100 } });
 
     var buf: [max_groups]Group = undefined;
     const groups = find(&gs, &.{ 1004, 1007 }, &buf);
@@ -225,9 +239,9 @@ test "editor floats side by side, as Telescope's, are one group" {
     var gs: Grids = .{};
     defer gs.deinit(testing.allocator);
     // prompt over results, preview to the right with a gap of a cell
-    try addFloat(&gs, 3, 1010, 40, 3, .{ .screen = .{ 2, 2 } });
-    try addFloat(&gs, 4, 1011, 40, 20, .{ .screen = .{ 5, 2 } });
-    try addFloat(&gs, 5, 1012, 40, 23, .{ .screen = .{ 2, 43 } });
+    try addFloat(&gs, 3, 1010, 40, 3, .{ .editor_pos = .{ 2, 2 } });
+    try addFloat(&gs, 4, 1011, 40, 20, .{ .editor_pos = .{ 5, 2 } });
+    try addFloat(&gs, 5, 1012, 40, 23, .{ .editor_pos = .{ 2, 43 } });
     var buf: [max_groups]Group = undefined;
     // only the prompt takes focus
     const groups = find(&gs, &.{1010}, &buf);
@@ -242,7 +256,7 @@ test "an editor completion menu nobody entered stays in the pane" {
     var gs: Grids = .{};
     defer gs.deinit(testing.allocator);
     // a menu opened relative to the editor, as nvim-cmp's: focusable, never entered
-    try addFloat(&gs, 4, 1021, 30, 8, .{ .screen = .{ 7, 41 } });
+    try addFloat(&gs, 4, 1021, 30, 8, .{ .editor_pos = .{ 7, 41 } });
     // and its scrollbar, on the menu
     try addFloat(&gs, 5, 1022, 1, 3, .{ .anchor_grid = 4, .col = 29 });
     var buf: [max_groups]Group = undefined;
@@ -255,9 +269,9 @@ test "a completion menu goes with the command line popup it completes" {
     var gs: Grids = .{};
     defer gs.deinit(testing.allocator);
     // the command line popup, as noice makes it: unfocusable, so a floating pane
-    try addFloat(&gs, 3, 1020, 62, 3, .{ .focusable = false, .screen = .{ 4, 40 } });
+    try addFloat(&gs, 3, 1020, 62, 3, .{ .focusable = false, .editor_pos = .{ 4, 40 } });
     // blink's menu right under it: focusable, never entered
-    try addFloat(&gs, 4, 1021, 30, 8, .{ .screen = .{ 7, 41 } });
+    try addFloat(&gs, 4, 1021, 30, 8, .{ .editor_pos = .{ 7, 41 } });
     var buf: [max_groups]Group = undefined;
     const groups = find(&gs, &.{}, &buf);
     try testing.expectEqual(1, groups.len);
@@ -268,7 +282,7 @@ test "which-key, across the bottom of the editor, gets a floating pane" {
     var gs: Grids = .{};
     defer gs.deinit(testing.allocator);
     // as wide as the editor, which is the whole Rex window, not one pane
-    try addFloat(&gs, 3, 1030, 200, 8, .{ .focusable = false, .screen = .{ 40, 0 } });
+    try addFloat(&gs, 3, 1030, 200, 8, .{ .focusable = false, .editor_pos = .{ 40, 0 } });
     var buf: [max_groups]Group = undefined;
     const groups = find(&gs, &.{}, &buf);
     try testing.expectEqual(1, groups.len);
@@ -280,7 +294,7 @@ test "a float hanging out of an editor float isn't in its box" {
     var gs: Grids = .{};
     defer gs.deinit(testing.allocator);
     // which-key's box, just refitted, and its footer line not carried yet
-    try addFloat(&gs, 3, 1080, 26, 15, .{ .focusable = false, .screen = .{ 7, 51 } });
+    try addFloat(&gs, 3, 1080, 26, 15, .{ .focusable = false, .editor_pos = .{ 7, 51 } });
     try addFloat(&gs, 4, 1081, 28, 1, .{ .focusable = false, .anchor_grid = 3, .row = 16, .col = 1 });
     var buf: [max_groups]Group = undefined;
     const groups = find(&gs, &.{}, &buf);
@@ -293,8 +307,8 @@ test "a float hanging out of an editor float isn't in its box" {
 test "stacked notifications keep their own groups" {
     var gs: Grids = .{};
     defer gs.deinit(testing.allocator);
-    try addFloat(&gs, 3, 1040, 30, 3, .{ .focusable = false, .screen = .{ 0, 100 } });
-    try addFloat(&gs, 4, 1041, 30, 3, .{ .focusable = false, .screen = .{ 3, 100 } });
+    try addFloat(&gs, 3, 1040, 30, 3, .{ .focusable = false, .editor_pos = .{ 0, 100 } });
+    try addFloat(&gs, 4, 1041, 30, 3, .{ .focusable = false, .editor_pos = .{ 3, 100 } });
     var buf: [max_groups]Group = undefined;
     try testing.expectEqual(2, find(&gs, &.{}, &buf).len);
 }
@@ -303,10 +317,60 @@ test "a picker's unfocusable border windows join it" {
     var gs: Grids = .{};
     defer gs.deinit(testing.allocator);
     // Telescope's prompt and the border window around it, both on the editor
-    try addFloat(&gs, 3, 1070, 42, 5, .{ .focusable = false, .screen = .{ 1, 1 } });
-    try addFloat(&gs, 4, 1071, 40, 3, .{ .screen = .{ 2, 2 } });
+    try addFloat(&gs, 3, 1070, 42, 5, .{ .focusable = false, .editor_pos = .{ 1, 1 } });
+    try addFloat(&gs, 4, 1071, 40, 3, .{ .editor_pos = .{ 2, 2 } });
     var buf: [max_groups]Group = undefined;
     const groups = find(&gs, &.{1071}, &buf);
     try testing.expectEqual(1, groups.len);
     try testing.expectEqual(@as(usize, 2), groups[0].tops_len);
+}
+
+/// A picker, an unfocusable box with a list on it and its input above the
+/// list, and a notification, which nothing in can take focus.
+fn addPickerAndNotification(gs: *Grids) !void {
+    try addFloat(gs, 3, 1002, 60, 20, .{ .focusable = false, .editor_pos = .{ 4, 10 } });
+    try addFloat(gs, 4, 1004, 58, 1, .{ .anchor_grid = 3, .row = 1, .col = 1, .zindex = 60 });
+    try addFloat(gs, 5, 1005, 58, 16, .{ .anchor_grid = 3, .row = 3, .col = 1 });
+    try addFloat(gs, 6, 1006, 30, 6, .{ .focusable = false, .editor_pos = .{ 0, 100 } });
+}
+
+test focusableWin {
+    const cases = [_]struct {
+        name: []const u8,
+        /// The group, by index, among those `find` gives with the input entered.
+        group: usize,
+        want: ?i64,
+    }{
+        .{ .name = "a picker: its input, the highest that can", .group = 0, .want = 1004 },
+        .{ .name = "a notification: none", .group = 1, .want = null },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.name});
+        var gs: Grids = .{};
+        defer gs.deinit(testing.allocator);
+        try addPickerAndNotification(&gs);
+        var buf: [max_groups]Group = undefined;
+        const groups = find(&gs, &.{1004}, &buf);
+        try testing.expectEqual(2, groups.len);
+        try testing.expectEqual(c.want, focusableWin(&gs, &groups[c.group]));
+    }
+}
+
+test "Grids.topOf" {
+    const cases = [_]struct {
+        name: []const u8,
+        win: i64,
+        want: ?u32,
+    }{
+        .{ .name = "an editor float is its own", .win = 1002, .want = 3 },
+        .{ .name = "a float hanging from one", .win = 1005, .want = 3 },
+        .{ .name = "a window with no grid", .win = 9999, .want = null },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.name});
+        var gs: Grids = .{};
+        defer gs.deinit(testing.allocator);
+        try addPickerAndNotification(&gs);
+        try testing.expectEqual(c.want, gs.topOf(c.win));
+    }
 }

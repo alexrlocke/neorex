@@ -4,7 +4,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const lua_notes = @import("lua_notes");
-const Grids = @import("screen").Grids;
+const Grids = @import("nvim_ui").Grids;
 
 const WindowChanges = @This();
 

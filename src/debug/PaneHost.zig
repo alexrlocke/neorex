@@ -25,7 +25,7 @@ next_id: u32 = 1,
 const Pane = struct {
     id: u32,
     stream: net.Stream,
-    terminal: term.Terminal,
+    terminal: term.Tty,
     parser: term.input.Parser = .{},
 };
 
