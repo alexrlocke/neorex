@@ -8,9 +8,10 @@
 //! deciding. The model holds the daemon's state and does no I/O, so it is
 //! tested on its own. Daemon records what Neovim, Rex and the panes'
 //! terminals report in the model, asks it what to do, and does it. Most of
-//! the decisions are in src/model/policy.zig, where new splits open and how
-//! big they are in sizing.zig, and the conversions between Neovim's cells
-//! and Rex's fractions in geometry.zig.
+//! the decisions are in src/model/policy.zig. Where new splits open and how
+//! big they are is in sizing.zig, how floating panes follow their floats is
+//! in layers.zig, and the conversions between Neovim's cells and Rex's
+//! fractions are in geometry.zig.
 // TODO: Needs a pretty major rewrite
 
 const std = @import("std");
@@ -350,7 +351,7 @@ fn handleResize(self: *Daemon, pane: *model.Pane) !void {
     surface.view.resize(window_size.col, window_size.row);
     pane.terminal_size = .{ window_size.col, window_size.row };
     try self.sizeWindow(pane);
-    // whatever Rex gave, asked for or not: the floats fit it
+    // If the user has resized a floating pane, fit its floats to the new size.
     if (pane.layer != null) try self.refit(pane);
     if (pane == self.panes.focused(self.editor.current_win)) try self.fitUiTo(pane);
     try self.nvim_client.flush();
@@ -689,7 +690,13 @@ fn onSplitMade(self: *Daemon, pane_id: u32, block: []const u8) !void {
     if (p.neovim_window_handle == self.editor.current_win) try self.rex_session.focus(p.rex_block);
 }
 
-/// Rex made the floating pane's layer: link it, and focus it if its float is current.
+/// Called when Rex has made the layer for a floating pane. Links the pane
+/// to its block and layer, and focuses the pane if it shows the current
+/// float.
+///
+/// Neorex keeps ownership of the block, so Rex applies the terminal sizes
+/// it asks for straight away. It gives the block up the first time the
+/// user moves the layer (see `onLayerBounds`).
 fn onLayerMade(self: *Daemon, pane_id: u32, block: []const u8, layer: ?[]const u8) !void {
     // its floats closed while Rex made it: nothing will draw there
     const p = self.panes.byId(pane_id) orelse {
@@ -700,7 +707,6 @@ fn onLayerMade(self: *Daemon, pane_id: u32, block: []const u8, layer: ?[]const u
         std.debug.print("neorex daemon: not a block id: {s}\n", .{block});
         break :blk null;
     };
-    try self.rex_session.disown(block);
     const l = &p.layer.?;
     if (layer) |id| l.id = rex.ids.layer(id) catch null;
     l.bounds_asked -|= 1;
@@ -751,25 +757,26 @@ fn readLayout(self: *Daemon, wins: []const std.json.Value) !void {
     }
 }
 
-/// A floating layer of ours somewhere else: the user moved it, so its
-/// floats follow, and from now on its size is theirs.
+/// Called when a Rex view shows block `block` floating at `bounds`. If the
+/// block is one of our floating panes and the user has moved it, fits its
+/// floats to the pane. The first time, it also gives up the block, so the
+/// Rex app showing it sizes the terminal from then on.
 fn onLayerBounds(self: *Daemon, block: []const u8, bounds: rex.layout.Rect) void {
     const p = self.panes.byBlock(block) orelse return;
-    const l = if (p.layer) |*l| l else return;
-    // a view from before Rex did what we asked
-    if (l.bounds_asked > 0) return;
-    if (model.geometry.sameBounds(bounds, l.bounds, self.grid1Size())) return;
-    l.bounds = bounds;
-    l.user_placed = true;
-    self.sizeLayer(p, model.geometry.layerSize(bounds, self.grid1Size())) catch {};
+    switch (model.layers.userMove(p, bounds, self.grid1Size())) {
+        .none => return,
+        .first => self.rex_session.disown(block) catch {},
+        .again => {},
+    }
+    self.refit(p) catch {};
 }
 
 // floating panes
 
-/// Matches floating panes to groups of floats: new groups get one, and
-/// those whose group closed hang up. A floating pane opens at the size its
-/// floats ask for, then its size is Rex's: when they ask again, Rex may
-/// grant it (`onFloatsMoved`), and either way they fit what Rex gives.
+/// Matches floating panes to groups of floats. Each new group gets a pane,
+/// and a pane whose group has closed hangs up. A pane opens at the size of
+/// its floats and follows them as they change (see `onFloatsMoved`), until
+/// the user moves it.
 fn reconcileLayers(self: *Daemon) !void {
     var buf: [nvim_ui.FloatGroups.max_groups]nvim_ui.FloatGroups.Group = undefined;
     const groups = if (self.rex_session.conn != .closed) nvim_ui.FloatGroups.find(&self.grids, self.editor.enteredFloats(), &buf) else buf[0..0];
@@ -802,32 +809,22 @@ fn reconcileLayers(self: *Daemon) !void {
     }
 }
 
-/// A floating pane's floats moved or resized themselves: a request for
-/// another size and place, which Rex grants as far as the window allows,
-/// unless the user placed the pane. Either way the floats end up fitting
-/// the pane Rex gives, and nothing is drawn until then.
+/// Called when a floating pane's floats have moved or resized themselves.
+/// Asks Rex to move and resize the pane to follow them (see
+/// `model.layers.follow`). If the user has moved the pane, fits the floats
+/// back to it instead.
+///
+/// Neorex owns the block, so Rex resizes the terminal straight away. The
+/// pane is not drawn until the terminal reports its new size (see
+/// `handleResize`), or until the wait for it runs out.
 fn onFloatsMoved(self: *Daemon, p: *model.Pane) !void {
-    const l = &p.layer.?;
-    // the user's size wins; and until Rex has made it, there's nothing to ask
-    if (l.user_placed or l.id == null or p.rex_block == null) return self.refit(p);
-    const bounds = model.geometry.layerBounds(l.group.box, self.grid1Size()) orelse return self.refit(p);
-    if (!model.geometry.sameBounds(bounds, l.bounds, self.grid1Size())) {
-        try self.rex_session.resizeLayer(p.id, &l.id.?, bounds);
-        l.bounds = bounds;
-        l.bounds_asked += 1;
+    const f = model.layers.follow(p, self.grid1Size());
+    if (f.bounds) |bounds| try self.rex_session.resizeLayer(p.id, &p.layer.?.id.?, bounds);
+    if (f.size) |size| {
+        try self.rex_session.resizeTerminal(&p.rex_block.?, size[0], size[1]);
+        try self.addTimer(.layout_timer, layout_wait_ms);
     }
-    try self.sizeLayer(p, model.geometry.layerSize(bounds, self.grid1Size()));
-}
-
-/// Gives a floating pane's terminal `size` and fits its floats to it. No
-/// app sizes that terminal (none owns it), so we ask Rex, and the floats fit
-/// once it says its size (`handleResize`), or once the wait is over.
-fn sizeLayer(self: *Daemon, p: *model.Pane, size: [2]u32) !void {
-    const current = p.terminal_size orelse return;
-    if (std.mem.eql(u32, &current, &size)) return self.refit(p);
-    try self.rex_session.resizeTerminal(&p.rex_block.?, size[0], size[1]);
-    p.awaiting_layout = true;
-    try self.addTimer(.layout_timer, layout_wait_ms);
+    try self.refit(p);
 }
 
 /// Fits a floating pane's floats to it, holding it back until they do.
@@ -855,24 +852,20 @@ fn newLayer(self: *Daemon, g: nvim_ui.FloatGroups.Group) !void {
                 // a login session prints "Last login" before the pane draws
                 .login = false,
                 .command = &[_][]const u8{ self.exe, "pane", self.sock, id },
-                // the size it shows at: no Rex app sizes a floating pane's
-                // terminal (the block has no owner once we disown it), so
-                // without this it stays 80x24, and Rex shows only the top left
-                // of one bigger than the pane, as which-key's
+                // Without a size the terminal starts at 80x24, and a smaller
+                // pane, such as which-key's, would show only its top left.
                 .size = .{ .columns = size[0], .rows = size[1] },
             },
         },
     });
 }
 
-/// Fits a floating pane's floats to where it is and the size Rex gave it.
-/// Returns the request's id, if it sent one.
+/// Moves a floating pane's floats so they fill the pane, if they need to
+/// move (see `model.layers.fitBox`). Returns the id of the request sent to
+/// Neovim, or null if none was sent.
 fn followLayer(self: *Daemon, p: *model.Pane) !?u32 {
-    const l = if (p.layer) |*l| l else return null;
-    const terminal_size = p.terminal_size orelse return null;
-    const box = model.geometry.floatsBox(l.bounds, terminal_size, self.grid1Size()) orelse return null;
-    const g = l.group;
-    if (std.mem.eql(i64, &g.box, &box)) return null;
+    const box = model.layers.fitBox(p, self.grid1Size()) orelse return null;
+    const g = p.layer.?.group;
     var wins: [16]i64 = undefined;
     var n: usize = 0;
     for (g.topGrids()) |top| if (self.grids.winOn(top)) |on| {
@@ -921,8 +914,7 @@ fn draw(self: *Daemon) !void {
             var mbuf: [nvim_ui.Grids.max_floats]nvim_ui.Grids.Placed = undefined;
             const members = nvim_ui.FloatGroups.members(&self.grids, &l.group, &mbuf);
             s.forwarder.grid = if (members.len > 0) members[0].grid else 1;
-            // the terminal's top left is where its editor floats start
-            const origin = [2]i32{ @intCast(l.group.box[0]), @intCast(l.group.box[1]) };
+            const origin = model.geometry.layerOrigin(l.group.box, p.terminal_size.?);
             break :blk s.view.frameFloats(&self.grids, members, origin, &s.terminal.writer) catch false;
         } else s.view.frame(&self.grids, p.grid(&self.grids), .{
             .focused = p == focused,

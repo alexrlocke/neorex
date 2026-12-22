@@ -30,6 +30,9 @@ pub const sizing = @import("sizing.zig");
 pub const geometry = @import("geometry.zig");
 /// The decisions: each reads the model and says what Daemon should do.
 pub const policy = @import("policy.zig");
+/// How floating panes follow their floats, and when they are handed over
+/// to the user.
+pub const layers = @import("layers.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());
