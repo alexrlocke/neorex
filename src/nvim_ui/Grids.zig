@@ -80,10 +80,13 @@ pub const Placed = struct {
     on_msg: bool = false,
     /// The editor-relative float it hangs from, itself included; 0 if none.
     top: u32 = 0,
+    /// The float at the bottom of its stack, on the grid under them all:
+    /// itself, or the one it hangs from, as a scrollbar from its menu.
+    base: u32 = 0,
 };
 
-/// Where a float sits on the grid under it all.
-pub const Place = struct { root: u32, row: i32, col: i32, top: u32 };
+/// Where a float sits on the grid under it all. `top` and `base` as `Placed` has them.
+pub const Place = struct { root: u32, row: i32, col: i32, top: u32, base: u32 };
 
 /// Most floats drawn over one pane.
 pub const max_floats = 16;
@@ -139,7 +142,7 @@ pub fn floatsOver(self: *const Grids, base: u32, include_editor: bool, skip: []c
         if (p.top != 0 and std.mem.indexOfScalar(u32, skip, p.top) != null) continue;
         const on_editor = p.root == 1 or p.root == self.msg_grid;
         if (p.root != base and !(include_editor and on_editor)) continue;
-        out[n] = .{ .grid = id, .row = p.row, .col = p.col, .zindex = w.float.zindex, .compindex = w.float.compindex, .on_editor = on_editor, .on_msg = p.root == self.msg_grid, .top = p.top };
+        out[n] = .{ .grid = id, .row = p.row, .col = p.col, .zindex = w.float.zindex, .compindex = w.float.compindex, .on_editor = on_editor, .on_msg = p.root == self.msg_grid, .top = p.top, .base = p.base };
         n += 1;
     }
     const placed = out[0..n];
@@ -166,20 +169,21 @@ pub fn place(self: *const Grids, id: u32) ?Place {
     var float = w.float;
     var top: u32 = 0;
     for (0..8) |_| {
+        const base = grid;
         const g = self.get(grid) orelse return null;
         if (float.anchor_grid == 1) {
             top = grid;
-            if (float.editor_pos) |pos| return .{ .root = 1, .row = row + pos[0], .col = col + pos[1], .top = top };
+            if (float.editor_pos) |pos| return .{ .root = 1, .row = row + pos[0], .col = col + pos[1], .top = top, .base = base };
         }
         row += @as(i32, @intFromFloat(@floor(float.row))) - if (float.anchor == .sw or float.anchor == .se) @as(i32, @intCast(g.height)) else 0;
         col += @as(i32, @intFromFloat(@floor(float.col))) - if (float.anchor == .ne or float.anchor == .se) @as(i32, @intCast(g.width)) else 0;
         grid = float.anchor_grid;
         const under = self.wins.get(grid) orelse {
             // the message grid sits on grid 1 at msg_row
-            if (grid == self.msg_grid) return .{ .root = grid, .row = row + @as(i32, @intCast(self.msg_row)), .col = col, .top = top };
-            return .{ .root = grid, .row = row, .col = col, .top = top };
+            if (grid == self.msg_grid) return .{ .root = grid, .row = row + @as(i32, @intCast(self.msg_row)), .col = col, .top = top, .base = base };
+            return .{ .root = grid, .row = row, .col = col, .top = top, .base = base };
         };
-        if (under.kind != .float) return .{ .root = grid, .row = row, .col = col, .top = top };
+        if (under.kind != .float) return .{ .root = grid, .row = row, .col = col, .top = top, .base = base };
         float = under.float;
     }
     return null;
@@ -610,11 +614,11 @@ test "floats are placed over the grid under them" {
     var buf: [max_floats]Placed = undefined;
     const over = gs.floatsOver(2, false, &.{}, &buf);
     try testing.expectEqual(2, over.len);
-    try testing.expectEqual(Placed{ .grid = 4, .row = 5, .col = 7, .zindex = 40, .compindex = 0 }, over[0]);
-    try testing.expectEqual(Placed{ .grid = 3, .row = 4, .col = 6, .zindex = 50, .compindex = 0 }, over[1]);
+    try testing.expectEqual(Placed{ .grid = 4, .row = 5, .col = 7, .zindex = 40, .compindex = 0, .base = 3 }, over[0]);
+    try testing.expectEqual(Placed{ .grid = 3, .row = 4, .col = 6, .zindex = 50, .compindex = 0, .base = 3 }, over[1]);
     const all = gs.floatsOver(2, true, &.{}, &buf);
     try testing.expectEqual(3, all.len);
-    try testing.expectEqual(Placed{ .grid = 5, .row = 7, .col = 2, .zindex = 50, .compindex = 0, .on_editor = true, .top = 5 }, all[2]);
+    try testing.expectEqual(Placed{ .grid = 5, .row = 7, .col = 2, .zindex = 50, .compindex = 0, .on_editor = true, .top = 5, .base = 5 }, all[2]);
     // left out with the editor float it hangs from
     try testing.expectEqual(2, gs.floatsOver(2, true, &.{5}, &buf).len);
 }
@@ -634,9 +638,9 @@ test "floats over an editor float hang from it" {
             try floatEvent(w, 5, "NW", 4, 0, 2, 52, null);
         }
     }.f);
-    try testing.expectEqual(Place{ .root = 1, .row = 2, .col = 5, .top = 3 }, gs.place(3).?);
-    try testing.expectEqual(Place{ .root = 1, .row = 3, .col = 6, .top = 3 }, gs.place(4).?);
-    try testing.expectEqual(Place{ .root = 1, .row = 3, .col = 8, .top = 3 }, gs.place(5).?);
+    try testing.expectEqual(Place{ .root = 1, .row = 2, .col = 5, .top = 3, .base = 3 }, gs.place(3).?);
+    try testing.expectEqual(Place{ .root = 1, .row = 3, .col = 6, .top = 3, .base = 3 }, gs.place(4).?);
+    try testing.expectEqual(Place{ .root = 1, .row = 3, .col = 8, .top = 3, .base = 3 }, gs.place(5).?);
     var buf: [max_floats]Placed = undefined;
     try testing.expectEqual(0, gs.floatsOver(1, true, &.{3}, &buf).len);
 }
