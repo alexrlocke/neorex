@@ -55,13 +55,15 @@ pub const Layer = struct {
     /// Where it sits in the window, as fractions: x, y, w, h. What we asked
     /// for, until the user moves it.
     bounds: [4]f64 = .{ 0, 0, 0, 0 },
-    /// The group's box when it was last refitted or asked to be. Its floats
-    /// are fitted again only when they move off it on their own, as
-    /// which-key's do on every key: so a refit that lands short, or floats
-    /// that can't be refitted, as Telescope's, are never asked again and again.
+    /// The group's box when the pane last followed or refitted its floats.
+    /// The pane reacts again only when the floats move off this box on
+    /// their own, as which-key's do on every key. This way a refit that
+    /// lands short, or floats that can't be refitted, such as Telescope's,
+    /// don't cause the same request again and again.
     settled: [4]i64 = .{ 0, 0, 0, 0 },
-    /// The user moved or resized it in Rex: its size is theirs, and its
-    /// floats asking for another are refused, fitted back to it instead.
+    /// Whether the user has moved or resized the layer in Rex. If so, its
+    /// size is theirs. Neorex has given up its block, stops resizing it, and
+    /// fits the floats to the pane instead.
     user_placed: bool = false,
     /// Moves or resizes we asked Rex for, its making included, not answered
     /// yet: views until then may show its bounds from before, which aren't
