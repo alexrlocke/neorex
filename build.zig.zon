@@ -1,7 +1,7 @@
 .{
     .name = .neorex,
     // the one version: release.yml checks tags against it, and flake.nix reads it
-    .version = "0.3.2",
+    .version = "0.3.3",
     // Generated once by Zig and never changed: it's how a newer neorex is
     // known to be the same package. A fork that isn't replacing neorex
     // should regenerate it (delete the field and run `zig build`).
