@@ -10,7 +10,8 @@ floating pane. Floats on the whole editor that you go into, such as pickers,
 and ones you can't go into, such as which-key and notifications, open in Rex
 floating panes, along with any floats attached to them. The completion menu,
 floats at the cursor or on a window, and statuslines are drawn inside the pane
-they belong to.
+they belong to. One that would run past the pane's side, such as LSP hover
+near its right edge, moves across to fit.
 
 ![neorex demo](assets/demo.gif)
 
