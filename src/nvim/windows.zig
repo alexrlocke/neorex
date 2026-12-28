@@ -56,6 +56,23 @@ pub fn close(nvim: *Client, win: i64) !void {
     try msgpack.writeInt(nvim.writer(), win);
 }
 
+/// Tells plugins which Rex block shows which window: sets
+/// `vim.g.neorex_panes` and triggers `User NeorexPanesChanged`.
+///
+/// `links` is a slice of structs with two fields: `block`, a byte array with
+/// the block's id, and `win`, an integer window handle. The daemon passes
+/// `model.PaneLinks.Link`, which this module doesn't import.
+pub fn publishPanes(nvim: *Client, links: anytype) !void {
+    _ = try nvim.execLua("neorex.publish_panes(...)", 1);
+    const w = nvim.writer();
+    try msgpack.writeArrayHeader(w, @intCast(links.len));
+    for (links) |link| {
+        try msgpack.writeArrayHeader(w, 2);
+        try msgpack.writeStr(w, &link.block);
+        try msgpack.writeInt(w, link.win);
+    }
+}
+
 /// Returns the request's id.
 pub fn setCurrent(nvim: *Client, win: i64) !u32 {
     const id = try nvim.request("nvim_set_current_win", 1);

@@ -33,6 +33,8 @@ pub const policy = @import("policy.zig");
 /// How floating panes follow their floats, and when they are handed over
 /// to the user.
 pub const layers = @import("layers.zig");
+/// Which Rex block shows which Neovim window, for neorex to tell plugins.
+pub const PaneLinks = @import("PaneLinks.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

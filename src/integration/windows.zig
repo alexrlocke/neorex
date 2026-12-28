@@ -664,3 +664,38 @@ test "clipboard: the user's g:clipboard wins" {
         }
     }.f));
 }
+
+test "panes: a plugin is told each time the list changes" {
+    var buf: [1024]u8 = undefined;
+    // This plugin loads before windows.lua runs. On each event it reports
+    // 100 times the number of events so far, plus the window listed for
+    // 'blockb', if any. It borrows the 'cmdheight' note to do so.
+    var h = try optionsHarness(&buf, &.{
+        "--cmd",
+        \\lua local events = 0
+        \\vim.api.nvim_create_autocmd('User', { pattern = 'NeorexPanesChanged', callback = function()
+        \\  events = events + 1
+        \\  local win = 0
+        \\  for _, p in ipairs(vim.g.neorex_panes) do if p.block == 'blockb' then win = p.win end end
+        \\  vim.rpcnotify(0, 'neorex_cmdheight', events * 100 + win)
+        \\end })
+    });
+    defer h.deinit();
+    const Link = struct { block: [6]u8, win: i64 };
+    const steps = [_]struct { name: []const u8, links: []const Link, want: i64 }{
+        .{ .name = "one pane", .links = &.{.{ .block = "blocka".*, .win = 5 }}, .want = 100 },
+        .{ .name = "a second pane", .links = &.{ .{ .block = "blocka".*, .win = 5 }, .{ .block = "blockb".*, .win = 7 } }, .want = 207 },
+        .{ .name = "no panes left", .links = &.{}, .want = 300 },
+    };
+    for (steps) |s| {
+        errdefer std.debug.print("step: {s}\n", .{s.name});
+        h.want = s.want;
+        try nvim.windows.publishPanes(&h.nvim_client, s.links);
+        try h.nvim_client.flush();
+        try testing.expect(try h.until(struct {
+            fn f(x: *Harness) bool {
+                return lastCmdheight(x) orelse 0 == x.want;
+            }
+        }.f));
+    }
+}

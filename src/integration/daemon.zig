@@ -60,6 +60,25 @@ test "a split opens a Rex pane beside its window, and closing the window closes 
     }
 }
 
+test "vim.g.neorex_panes has the block of a new split" {
+    try requireNvim();
+    var server: Server = try .init(testing.allocator, testing.io, testing.environ);
+    defer server.deinit();
+    errdefer printDiagnostics(&server);
+
+    const first = try server.openWindow(neorex_argv);
+    try server.waitForOutput(first, empty_window);
+    try server.typeInto(first, ":vsplit\r");
+    _ = try server.waitForRequest("session.new_split");
+    const second = server.blocks.items.len - 1;
+    try server.waitForOutput(second, empty_window);
+
+    // Write the block listed for the current window into its buffer, where
+    // the pane shows it.
+    try server.typeInto(second, ":call setline(1, filter(copy(g:neorex_panes), 'v:val.win == win_getid()')[0].block)\r");
+    try server.waitForOutput(second, &server.blocks.items[second].id);
+}
+
 test "the daemon ends cleanly and leaves no files behind" {
     const cases = [_]struct {
         name: []const u8,

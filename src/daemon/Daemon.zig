@@ -59,6 +59,8 @@ titles: model.Titles = .{},
 rex_layout: rex.layout.Tree = .{},
 /// What `vim.g.neorex_config` last chose, as applied.
 options: nvim.Options = .default,
+/// Which Rex block shows which Neovim window, as plugins were last told.
+pane_links: model.PaneLinks = .{},
 /// Set by `stop`; `run` returns it.
 stopped: ?StopReason = null,
 
@@ -206,10 +208,15 @@ fn handle(self: *Daemon, e: Loop.Event) !void {
 }
 
 /// After each batch of events: tells Neovim whether any pane has focus,
-/// and names panes and the tab after their files. Losing focus waits a
-/// moment, in case another pane gains it.
+/// names panes and the tab after their files, and tells plugins which block
+/// shows which window. Losing focus waits a moment, in case another pane
+/// gains it.
 fn afterBatch(self: *Daemon) !void {
     try self.sendFocus(false);
+    if (self.editor.ready) if (self.pane_links.update(&self.panes)) |links| {
+        try nvim.windows.publishPanes(self.nvim_client, links);
+        try self.nvim_client.flush();
+    };
     try self.titles.sync(self.gpa, &self.panes);
     for (self.panes.list.items) |*p| {
         if (self.titles.pendingLabel(p)) |label| {
