@@ -15,12 +15,6 @@ near its right edge, moves across to fit.
 
 ![neorex demo](assets/demo.gif)
 
-## Status
-
-Very early and rough, bugs / missing features are to be expected.
-
-AI has been used heavily in building neorex due to limits on my available time. A lot of the code needs large improvements, cleanup, better design etc. I will be doing this incrementally - any contributions are welcome.
-
 ## Requirements
 
 - macOS or Linux
@@ -252,6 +246,26 @@ If no connected Rex app can show a prompt, Neovim asks instead. Anything else
 that stops Rex asking, such as Rex already asking something or its config not
 loading neorex's actions, shows a message and asks nothing.
 
+## For plugin authors
+
+`vim.g.neorex_panes` lists the Rex block and Neovim window of each pane, as
+`{ { block = "block:…", win = 1000 }, … }`. The `User` autocommand
+`NeorexPanesChanged` fires after it changes. Your plugin may load before the
+list is first set, so read it once and also listen for changes:
+
+```lua
+local function update()
+  for _, pane in ipairs(vim.g.neorex_panes or {}) do
+    print(pane.block, pane.win)
+  end
+end
+vim.api.nvim_create_autocmd("User", { pattern = "NeorexPanesChanged", callback = update })
+update()
+```
+
+Floating panes aren't listed. A window can close just before the list is
+updated, so check it with `nvim_win_is_valid` first.
+
 ## Clipboard
 
 When Neovim finds no clipboard tool (`wl-copy`, `xclip`, `pbcopy`...), as on a
@@ -274,16 +288,6 @@ Setting `g:clipboard` yourself turns this off.
   "Press ENTER".
 - No global statusline: neorex sets `laststatus=3` to `2`, so each pane shows
   its own window's statusline. Neovim draws none on neorex's windows with `3`.
-
-## Plans
-
-The parts of neorex that any Rex application could use will move to their own
-repository, as Zig modules, possibly:
-
-- a Rex API client (WebSocket and the control protocol)
-- terminal key input (the kitty keyboard protocol) and tty modes
-- a renderer that draws cell grids into Rex panes
-- handing a pane's terminal to another process (`neorex pane`'s fd passing)
 
 ## License
 

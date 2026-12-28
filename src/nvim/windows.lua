@@ -527,6 +527,27 @@ function M.configure(config)
   report_options()
 end
 
+--- Tells plugins which Rex block shows which window. Sets
+--- vim.g.neorex_panes, then triggers the User autocommand
+--- NeorexPanesChanged. The README documents both for plugin authors.
+---
+--- The daemon calls this when a link changes. `links` holds a
+--- { block, win } pair for each pane that shows a window.
+---
+--- The list is a global variable and not a module in runtime/lua, because
+--- plugin managers such as lazy.nvim can remove neorex's runtime from
+--- 'runtimepath'.
+function M.publish_panes(links)
+  local panes = {}
+  for i, link in ipairs(links) do panes[i] = { block = link[1], win = link[2] } end
+  vim.g.neorex_panes = panes
+  -- scheduled, so an error in a plugin's callback isn't reported to the
+  -- daemon as a failed request
+  vim.schedule(function()
+    api.nvim_exec_autocmds('User', { pattern = 'NeorexPanesChanged', modeline = false })
+  end)
+end
+
 -- :q in the last window quits Neovim: make it the tab's only ordinary window
 -- first. If Neovim then refuses (unsaved changes), the daemon adopts it again.
 api.nvim_create_autocmd('QuitPre', {
