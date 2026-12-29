@@ -73,6 +73,8 @@ test "vim.g.neorex_panes has the block of a new split" {
     const second = server.blocks.items.len - 1;
     try server.waitForOutput(second, empty_window);
 
+    // The pane can draw before the daemon has published its link.
+    try server.typeInto(second, ":call wait(5000, \"len(filter(copy(g:neorex_panes), 'v:val.win == win_getid()'))\")\r");
     // Write the block listed for the current window into its buffer, where
     // the pane shows it.
     try server.typeInto(second, ":call setline(1, filter(copy(g:neorex_panes), 'v:val.win == win_getid()')[0].block)\r");
