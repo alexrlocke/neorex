@@ -47,6 +47,14 @@ a tarball you downloaded yourself:
 minisign -Vm neorex-aarch64-macos.tar.gz -P RWSx8dufrslQk2iEQLeMJnfJIR4h1mg8j6JDo9UBbyzcQIF4cjAA6Z4w
 ```
 
+### Homebrew
+
+On macOS or Linux:
+
+```sh
+brew install alexrlocke/tap/neorex
+```
+
 ### Nix
 
 The flake builds neorex from source for Linux and Apple Silicon Macs:

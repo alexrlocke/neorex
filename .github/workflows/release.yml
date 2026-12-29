@@ -78,3 +78,39 @@ jobs:
         with:
           files: dist/*
           generate_release_notes: true
+
+  # Points the formula in alexrlocke/homebrew-tap at this release. If it
+  # fails, the release is still out: fix the cause and re-run this job.
+  # Secret: HOMEBREW_TAP_TOKEN, a token that can push to the tap.
+  homebrew:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/checkout@v4
+        with:
+          repository: alexrlocke/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+
+      - name: Update the formula
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$GITHUB_REF_NAME" --pattern checksums.txt
+          .github/update-homebrew-formula.sh "$GITHUB_REF_NAME" checksums.txt tap/Formula/neorex.rb
+
+      - name: Push it to the tap
+        working-directory: tap
+        run: |
+          if git diff --quiet; then
+            echo "the formula is already at $GITHUB_REF_NAME"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "chore(neorex): update to $GITHUB_REF_NAME"
+          git push
